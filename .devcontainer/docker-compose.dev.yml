@@ -1,0 +1,91 @@
+services:
+  mock-ecosystem:
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile.mock
+      args:
+        GO_DEV_IMAGE: ${GO_DEV_IMAGE:-golang:1.27-bookworm}
+    command:
+      - "--http-addr=:8081"
+      - "--cast-addr=:8009"
+      - "--ha-addr=:8123"
+      - "--ha-token=mock-ha-session"
+    ports:
+      - "8081:8081"
+      - "8009:8009"
+      - "8123:8123"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  workspace:
+    build:
+      context: .
+      dockerfile: Dockerfile.fullstack
+      args:
+        GO_DEV_IMAGE: ${GO_DEV_IMAGE:-golang:1.27-bookworm}
+        ANDROID_BASE_IMAGE: ${ANDROID_BASE_IMAGE:-eclipse-temurin:21-jdk-noble}
+        NODE_VERSION: ${NODE_VERSION:-v22.14.0}
+        HELM_VERSION: ${HELM_VERSION:-v3.17.1}
+        ANDROID_COMPILE_SDK: ${ANDROID_COMPILE_SDK:-35}
+        ANDROID_BUILD_TOOLS: ${ANDROID_BUILD_TOOLS:-35.0.0}
+        ANDROID_CMDLINE_TOOLS_REV: ${ANDROID_CMDLINE_TOOLS_REV:-11076708}
+    volumes:
+      - ..:/workspace:cached
+      - go-mod-cache:/go/pkg/mod
+      - gradle-cache:/root/.gradle
+    environment:
+      - MOCK_ECOSYSTEM_URL=http://mock-ecosystem:8081
+      - MOCK_CAST_ADDR=mock-ecosystem:8009
+      - MOCK_HA_URL=http://mock-ecosystem:8123
+      - MOCK_HA_SESSION=mock-ha-session
+    depends_on:
+      mock-ecosystem:
+        condition: service_healthy
+    command: sleep infinity
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+      args:
+        GO_DEV_IMAGE: ${GO_DEV_IMAGE:-golang:1.27-bookworm}
+        NODE_VERSION: ${NODE_VERSION:-v22.14.0}
+        HELM_VERSION: ${HELM_VERSION:-v3.17.1}
+    volumes:
+      - ..:/workspace:cached
+      - go-mod-cache:/go/pkg/mod
+    environment:
+      - MOCK_ECOSYSTEM_URL=http://mock-ecosystem:8081
+      - MOCK_CAST_ADDR=mock-ecosystem:8009
+      - MOCK_HA_URL=http://mock-ecosystem:8123
+      - MOCK_HA_SESSION=mock-ha-session
+    depends_on:
+      mock-ecosystem:
+        condition: service_healthy
+    command: sleep infinity
+
+  android:
+    build:
+      context: .
+      dockerfile: Dockerfile.android
+      args:
+        ANDROID_BASE_IMAGE: ${ANDROID_BASE_IMAGE:-eclipse-temurin:21-jdk-noble}
+        ANDROID_COMPILE_SDK: ${ANDROID_COMPILE_SDK:-35}
+        ANDROID_BUILD_TOOLS: ${ANDROID_BUILD_TOOLS:-35.0.0}
+        ANDROID_CMDLINE_TOOLS_REV: ${ANDROID_CMDLINE_TOOLS_REV:-11076708}
+    volumes:
+      - ..:/workspace:cached
+      - gradle-cache:/root/.gradle
+    environment:
+      - MOCK_ECOSYSTEM_URL=http://mock-ecosystem:8081
+    depends_on:
+      mock-ecosystem:
+        condition: service_healthy
+    command: sleep infinity
+
+volumes:
+  go-mod-cache:
+  gradle-cache:

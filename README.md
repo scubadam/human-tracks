@@ -1,0 +1,172 @@
+# human-tracks
+
+Open-source, local-first AI music filter and auto-skipper for **Android Auto**, **YouTube Music**, **Google Home / Nest Cast speakers**, and **Home Assistant**.
+
+Keep using the **official YouTube Music app** with your paid Premium account—no unofficial API clients, no ads, no closed-source notification listeners, no telemetry, and no PII collection.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Mobile["Android Phone & Android Auto"]
+        YTM["Official YouTube Music App"]
+        APK["human-tracks Android Sidecar<br/>(MediaSession Callback Only)"]
+        YTM -->|"MediaMetadata"| APK
+        APK -->|"skipToNext / Thumbs-Down"| YTM
+    end
+
+    subgraph Home["Optional Self-Hosted Go Server"]
+        SRV["human-tracks Server<br/>(REST API + Embedded Web UI)"]
+        CAST["CastV2 + mDNS Watcher"]
+        HA["Home Assistant WS Bridge"]
+        SPEAKER["Google Home / Nest Speakers"]
+        CAST <-->|"TLS :8009 QUEUE_UPDATE"| SPEAKER
+        HA <-->|"media_player.media_next_track"| SPEAKER
+    end
+
+    subgraph Sources["Public Metadata & Community Lists"]
+        FEEDS["mankidev / soul-over-ai / AiSList"]
+        MB["MusicBrainz API (Homonym Protection)"]
+        YTMETA["Public YTMusic Metadata"]
+    end
+
+    APK -.->|"Optional /api/v1/check<br/>(auto-fallback on-device)"| SRV
+    APK --> FEEDS
+    APK --> MB
+    SRV --> FEEDS
+    SRV --> MB
+    SRV --> YTMETA
+```
+
+---
+
+## Key Features
+
+- **Works natively with Android Auto:** The Android APK runs as a lightweight sidecar alongside the official YouTube Music app—no Android Auto developer hacks or Shizuku installer spoofing required.
+- **Privacy-first by construction:**
+  - Zero telemetry, zero analytics, zero Google Play Services (`com.google.android.gms`) dependencies.
+  - `onNotificationPosted` is an intentional no-op: the Android app **never** reads chat, email, or system notification text. It only binds `MediaController` callbacks to your explicitly selected music packages (default: `com.google.android.apps.youtube.music`).
+- **Google Home / Nest Speaker support (Go Server):**
+  - Direct LAN **CastV2 + mDNS** watcher discovers speakers automatically (`_googlecast._tcp.local.`) and sends `QUEUE_UPDATE (jump: 1)` when an AI track starts playing.
+  - Optional **Home Assistant WebSocket** bridge monitors `media_player.*` entities and invokes `media_player.media_next_track`.
+- **Configurable lists & detection logic:**
+  - Modes: `conservative` (default: skip only on positive AI signals), `strict` (require MusicBrainz human footprint or allowlist), and `blocklist_only` (100% offline checks).
+  - Actions: `skip_only` (default) or opt-in `thumbs_down_and_skip` on Android (invokes YouTube Music's `PlaybackState.CustomAction` dislike button with automatic `skipToNext()` fallback).
+  - Built-in **human homonym protection**: prevents skipping established pre-2023 human bands that happen to share a name with a newly created AI channel.
+  - **Loop protection (`SkipGuard`)**: per-device track deduplication and rapid consecutive-skip circuit breaker.
+  - Real-time community feed sync (`mankidev/aimusic-blocklist`, `xoundbyte/soul-over-ai`, `Override92/AiSList`), plus custom feed URLs, user allow/block artists, channel IDs (`UC...`), `@handles`, and regex patterns.
+  - Optional pluggable **webhook classifier** (`WEBHOOK_VERDICT_URL`) if you want to connect your own local LLM or script.
+
+---
+
+## Quick Start
+
+### 1. Android APK (Standalone — Android Auto & YouTube Music)
+
+1. Download `human-tracks-debug-apk` from **GitHub Actions** artifacts (or build locally with `cd android && ./gradlew assembleDebug`).
+2. Install the APK on your Android phone and open **human-tracks**.
+3. Tap **Grant Notification Access** and enable **human-tracks Media Session Guard**.
+4. Open **Lists & Feeds → Sync Feeds Now** to pull the latest community AI blocklists onto your device.
+5. Play YouTube Music normally in your car via **Android Auto**!
+6. *(Optional)* Under **Policy & Server**, enter your self-hosted Go server URL (e.g., `http://192.0.2.10:8080`) to share cache, policies, and speaker history. When driving away from home, the app seamlessly falls back to on-device evaluation.
+
+### 2. Go Server (Google Home Speakers, Web UI & Shared Cache)
+
+Copy `.env.example` / `config.example.yaml` and run via binary, Docker, or Helm:
+
+```bash
+# Run from source
+go run ./cmd/human-tracks --config config.example.yaml
+
+# Or run the container (with --network host for LAN Cast mDNS discovery)
+docker run -d --name human-tracks \
+  --network host \
+  -v $(pwd)/data:/data \
+  ghcr.io/scubadam/human-tracks:latest
+```
+
+Open `http://localhost:8080` to test any artist, inspect verdict reasoning, edit allow/block lists, change policy modes, sync community feeds, or view/clear history.
+
+### 3. Home Assistant Bridge (Optional)
+
+Set `HA_URL` and `HA_TOKEN` (a Home Assistant Long-Lived Access Token) in your environment or `config.yaml`:
+
+```bash
+HA_URL=http://homeassistant.example.local:8123 \
+HA_TOKEN=replace-with-home-assistant-long-lived-token \
+./human-tracks
+```
+
+---
+
+## REST API Reference
+
+When `HUMAN_TRACKS_API_TOKEN` is set, include `Authorization: Bearer <token>` on all `/api/v1/*` requests (`/healthz` stays open).
+
+| Method | Endpoint | Description |
+| :--- | :--- | :--- |
+| `GET` | `/healthz` | Liveness/readiness check |
+| `POST` | `/api/v1/check` | Evaluate a track (`artist`, `title`, `album`, `channel_id`, `source`, `device_name`) |
+| `GET` | `/api/v1/status` | Active policy, feed counts, cache size, Cast & HA status |
+| `GET` / `PUT` | `/api/v1/policy` | Read or update detection mode, action, thresholds, and disclosure rules |
+| `GET` | `/api/v1/lists` | View user allowlist and blocklist |
+| `POST` / `DELETE` | `/api/v1/lists/allow` | Add or remove `{ "kind": "artist\|channel_id\|pattern", "value": "..." }` |
+| `POST` / `DELETE` | `/api/v1/lists/block` | Add or remove `{ "kind": "artist\|channel_id\|pattern", "value": "..." }` |
+| `POST` | `/api/v1/feeds/sync` | Force immediate community feed refresh |
+| `GET` / `DELETE` | `/api/v1/history` | View or wipe bounded detection history |
+
+---
+
+## Development, DevContainers & Mock Ecosystem Testing
+
+All local builds, DevContainers, and GitHub Actions CI jobs share the exact same image versions from [`.devcontainer/.env`](.devcontainer/.env) and execute through [`scripts/ci-run.sh`](scripts/ci-run.sh).
+
+### DevContainer Profiles
+
+| Profile | Config | Includes |
+| :--- | :--- | :--- |
+| **Full-Stack (default)** | `.devcontainer/devcontainer.json` | Go 1.27, JDK 21, Android SDK 35, Node 22, Helm 3.17 + `mock-ecosystem` |
+| **Backend** | `.devcontainer/backend/devcontainer.json` | Go 1.27, Node 22, Helm 3.17 + `mock-ecosystem` |
+| **Android** | `.devcontainer/android/devcontainer.json` | JDK 21, Android SDK 35 + `mock-ecosystem` |
+
+### Built-In `mock-ecosystem` Service
+
+Every DevContainer starts [`cmd/mock-ecosystem`](cmd/mock-ecosystem/main.go), a self-contained mock stack with:
+- **HTTP upstream & test control API (`:8081`):** deterministic `mankidev_json`, `soul_over_ai_json`, and `aislist_txt` feeds, MusicBrainz v2 API, YouTube Music `WEB_REMIX` metadata, verdict webhook, plus `/mock/reset`, `/mock/cast/play`, `/mock/cast/skips`, `/mock/ha/play`, and `/mock/ha/skips`.
+- **TLS CastV2 mock speaker (`:8009`):** accepts TLS CastV2 frames, answers `PING`/`PONG`, broadcasts live `MEDIA_STATUS` tracks, and records `QUEUE_UPDATE (jump: 1)` skip commands.
+- **Mock Home Assistant WebSocket server (`:8123`):** implements `/api/websocket` auth, pushes live `state_changed` events, and records `media_player.media_next_track` service calls.
+
+### Running the Unified Runner
+
+```bash
+# Run everything (hygiene, backend, live integration, android)
+./scripts/ci-run.sh all
+
+# Or run individual stages
+./scripts/ci-run.sh hygiene
+./scripts/ci-run.sh backend
+./scripts/ci-run.sh integration
+./scripts/ci-run.sh android
+```
+
+To run the exact CI Compose stack locally:
+
+```bash
+docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml up -d --build mock-ecosystem backend
+docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml exec backend ./scripts/ci-run.sh integration
+```
+
+---
+
+## Privacy & Security
+
+- No analytics, tracking, crash reporting, or remote backend operated by this project.
+- Track verdicts and history stay strictly inside your local `data/state.json` (server) or app-private storage (Android), with one-click clearing and a `keep_history: false` option.
+- Android `usesCleartextTraffic="true"` is enabled solely so users can connect to a local LAN server over plain HTTP; use a TLS reverse proxy if exposing the server outside your home network.
+- See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## License
+
+Released under the [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE).

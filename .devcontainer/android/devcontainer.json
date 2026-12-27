@@ -1,0 +1,17 @@
+{
+  "name": "human-tracks (Android APK + Mock Ecosystem)",
+  "dockerComposeFile": "../docker-compose.dev.yml",
+  "service": "android",
+  "workspaceFolder": "/workspace",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "fwcd.kotlin",
+        "ms-azuretools.vscode-docker",
+        "redhat.vscode-yaml"
+      ]
+    }
+  },
+  "forwardPorts": [8081],
+  "postCreateCommand": "./scripts/ci-run.sh android"
+}

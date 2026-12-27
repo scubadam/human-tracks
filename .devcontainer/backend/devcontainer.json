@@ -1,0 +1,20 @@
+{
+  "name": "human-tracks (Backend: Go + Web + Mock Ecosystem)",
+  "dockerComposeFile": "../docker-compose.dev.yml",
+  "service": "backend",
+  "workspaceFolder": "/workspace",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "ms-azuretools.vscode-docker",
+        "redhat.vscode-yaml"
+      ],
+      "settings": {
+        "go.testFlags": ["-v", "-race"]
+      }
+    }
+  },
+  "forwardPorts": [8080, 8081, 8123],
+  "postCreateCommand": "./scripts/ci-run.sh backend"
+}

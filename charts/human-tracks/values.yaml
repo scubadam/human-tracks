@@ -1,0 +1,45 @@
+image:
+  repository: ghcr.io/scubadam/human-tracks
+  pullPolicy: IfNotPresent
+  tag: ""
+
+replicaCount: 1
+
+# Enable hostNetwork if you want automatic LAN mDNS discovery of Google Home Cast speakers.
+hostNetwork: false
+
+service:
+  type: ClusterIP
+  port: 8080
+
+persistence:
+  enabled: true
+  size: 256Mi
+  storageClass: ""
+
+config:
+  listen: ":8080"
+  dataDir: "/data"
+  policy:
+    mode: "conservative"
+    default_action: "skip_only"
+    min_feed_score: 6
+    protect_known_human_homonyms: true
+    skip_on_ai_disclosure: true
+  cast:
+    enabled: true
+    mdns_enabled: true
+    static_devices: []
+  home_assistant:
+    enabled: false
+    url: ""
+
+# Reference an existing Secret containing optional keys HUMAN_TRACKS_API_TOKEN and HA_TOKEN.
+existingSecret: ""
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    memory: 256Mi

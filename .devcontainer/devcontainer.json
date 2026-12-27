@@ -1,0 +1,21 @@
+{
+  "name": "human-tracks (Full-Stack: Go + Android + Mock Ecosystem)",
+  "dockerComposeFile": "docker-compose.dev.yml",
+  "service": "workspace",
+  "workspaceFolder": "/workspace",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "fwcd.kotlin",
+        "ms-azuretools.vscode-docker",
+        "redhat.vscode-yaml"
+      ],
+      "settings": {
+        "go.testFlags": ["-v", "-race"]
+      }
+    }
+  },
+  "forwardPorts": [8080, 8081, 8123],
+  "postCreateCommand": "./scripts/ci-run.sh backend"
+}

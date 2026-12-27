@@ -1,0 +1,97 @@
+# Example configuration for human-tracks
+# Copy to config.yaml and adjust for your environment.
+
+listen: ":8080"
+data_dir: "./data"
+api_token: ""
+
+policy:
+  # conservative | strict | blocklist_only
+  mode: "conservative"
+  # skip_only | thumbs_down_and_skip (Android clients apply thumbs-down when available)
+  default_action: "skip_only"
+  # Minimum confidence score for scored community feeds (e.g., mankidev/aimusic-blocklist)
+  min_feed_score: 6
+  # Protect pre-cutoff established human bands that share a generic name with an AI channel
+  protect_known_human_homonyms: true
+  # Skip tracks/albums with explicit generative-AI disclosure text
+  skip_on_ai_disclosure: true
+  # any_blocked | primary_only
+  collab_policy: "any_blocked"
+  disclosure_patterns:
+    - "(?i)\\b(fully gen ai|ai[- ]generated|made with suno|made with udio|suno ai|udio ai)\\b"
+  # Synthetic release-farm heuristic (only triggers if no human MusicBrainz footprint exists)
+  max_release_velocity_per_year: 15
+  human_cutoff_year: 2023
+  # Loop protection (SkipGuard)
+  skip_dedup_seconds: 15
+  max_consecutive_skips: 5
+  cooldown_seconds: 60
+
+lists:
+  allow_artists: []
+  allow_channel_ids: []
+  allow_patterns: []
+  block_artists: []
+  block_channel_ids: []
+  block_patterns: []
+
+feeds:
+  - name: "mankidev-aimusic"
+    url: "https://raw.githubusercontent.com/mankidev/aimusic-blocklist/HEAD/data/blocklist.json"
+    format: "mankidev_json"
+    enabled: true
+    sync_interval_hours: 24
+  - name: "soul-over-ai"
+    url: "https://raw.githubusercontent.com/xoundbyte/soul-over-ai/HEAD/dist/artists.json"
+    format: "soul_over_ai_json"
+    enabled: true
+    sync_interval_hours: 24
+  - name: "aislist"
+    url: "https://raw.githubusercontent.com/Override92/AiSList/HEAD/AiSList/aislist_blocklist.txt"
+    format: "aislist_txt"
+    enabled: true
+    sync_interval_hours: 24
+
+providers:
+  musicbrainz:
+    enabled: true
+    base_url: "https://musicbrainz.org"
+    timeout_ms: 2500
+  ytmusic:
+    enabled: true
+    base_url: "https://music.youtube.com"
+    timeout_ms: 2500
+  webhook:
+    enabled: false
+    url: ""
+    timeout_ms: 2000
+
+cast:
+  enabled: true
+  mdns_enabled: true
+  # Optional explicit speaker endpoints (RFC 5737 documentation example below)
+  static_devices: []
+  #  - "192.0.2.50:8009"
+  include_devices: []
+  exclude_devices: []
+  only_apps:
+    - "YouTube Music"
+    - "YouTube"
+  poll_interval_seconds: 15
+
+home_assistant:
+  enabled: false
+  url: ""
+  token: ""
+  entity_globs:
+    - "media_player.*"
+  only_apps:
+    - "YouTube Music"
+    - "Music Assistant"
+    - ""
+
+privacy:
+  keep_history: true
+  max_history_entries: 500
+  cache_ttl_hours: 168

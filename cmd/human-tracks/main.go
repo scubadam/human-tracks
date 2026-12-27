@@ -1,0 +1,129 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/scubadam/human-tracks/internal/cast"
+	"github.com/scubadam/human-tracks/internal/config"
+	"github.com/scubadam/human-tracks/internal/engine"
+	"github.com/scubadam/human-tracks/internal/feeds"
+	"github.com/scubadam/human-tracks/internal/homeassistant"
+	"github.com/scubadam/human-tracks/internal/providers/musicbrainz"
+	"github.com/scubadam/human-tracks/internal/providers/webhook"
+	"github.com/scubadam/human-tracks/internal/providers/ytmusic"
+	"github.com/scubadam/human-tracks/internal/server"
+	"github.com/scubadam/human-tracks/internal/store"
+	"github.com/scubadam/human-tracks/web"
+)
+
+func main() {
+	cfgPath := flag.String("config", "", "optional path to YAML configuration file")
+	flag.Parse()
+
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		logger.Error("failed to load configuration", "err", err)
+		os.Exit(1)
+	}
+
+	st, err := store.Open(cfg.DataDir, cfg)
+	if err != nil {
+		logger.Error("failed to open state store", "err", err)
+		os.Exit(1)
+	}
+
+	feedIdx := feeds.NewIndex(cfg.Feeds, nil)
+	if snap := st.FeedSnapshot(); snap != nil {
+		feedIdx.LoadSnapshot(*snap)
+	}
+
+	var mbClient engine.MusicBrainzLookup
+	if cfg.Providers.MusicBrainz.Enabled {
+		mbClient = musicbrainz.NewClient(
+			cfg.Providers.MusicBrainz.BaseURL,
+			time.Duration(cfg.Providers.MusicBrainz.TimeoutMs)*time.Millisecond,
+			time.Second,
+		)
+	}
+
+	var ytClient engine.YTMusicLookup
+	if cfg.Providers.YTMusic.Enabled {
+		ytClient = ytmusic.NewClient(
+			cfg.Providers.YTMusic.BaseURL,
+			time.Duration(cfg.Providers.YTMusic.TimeoutMs)*time.Millisecond,
+		)
+	}
+
+	var whClient engine.WebhookLookup
+	if cfg.Providers.Webhook.Enabled && cfg.Providers.Webhook.URL != "" {
+		whClient = webhook.NewClient(
+			cfg.Providers.Webhook.URL,
+			time.Duration(cfg.Providers.Webhook.TimeoutMs)*time.Millisecond,
+		)
+	}
+
+	eng := engine.New(st, feedIdx, mbClient, ytClient, whClient)
+	castWatcher := cast.NewWatcher(cfg.Cast, eng, st, logger)
+	haWatcher := homeassistant.NewWatcher(cfg.HomeAssistant, eng, st, logger)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// Initial async community feed sync + daily refresh.
+	go func() {
+		syncOnce := func() {
+			sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+			defer cancel()
+			if err := feedIdx.SyncAll(sctx); err != nil {
+				logger.Warn("feed sync completed with warnings", "err", err)
+			}
+			_ = st.SaveFeedSnapshot(feedIdx.ExportSnapshot())
+			a, c := feedIdx.Totals()
+			logger.Info("community feeds ready", "artists", a, "channels", c)
+		}
+		syncOnce()
+		ticker := time.NewTicker(24 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				syncOnce()
+			}
+		}
+	}()
+
+	go castWatcher.Start(ctx)
+	go haWatcher.Start(ctx)
+
+	srv := server.New(cfg.APIToken, st, feedIdx, eng, castWatcher, haWatcher, web.StaticFS())
+	httpSrv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		logger.Info("human-tracks listening", "addr", cfg.Listen, "mode", st.Policy().Mode)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("HTTP server error", "err", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = httpSrv.Shutdown(shutdownCtx)
+	logger.Info("human-tracks stopped")
+}

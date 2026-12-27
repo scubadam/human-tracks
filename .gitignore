@@ -1,0 +1,43 @@
+# Binaries and build outputs
+/human-tracks
+/human-tracks-*
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Runtime data and local overrides
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+/.env
+!.devcontainer/.env
+.env.local
+config.local.yaml
+config.yaml
+
+# Android local build and signing artifacts
+android/.gradle/
+android/local.properties
+android/**/build/
+android/captures/
+android/.idea/
+*.apk
+*.aab
+*.keystore
+*.jks
+!android/gradle/wrapper/gradle-wrapper.jar
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Temporary / test reports
+tmp/
+*.log

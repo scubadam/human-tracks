@@ -1,0 +1,198 @@
+package musicbrainz
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const defaultUserAgent = "HumanTracks/0.1.0 (+https://github.com/scubadam/human-tracks)"
+
+type HumanEvidence struct {
+	Found         bool   `json:"found"`
+	MBID          string `json:"mbid,omitempty"`
+	MatchedName   string `json:"matched_name,omitempty"`
+	EarliestYear  int    `json:"earliest_year,omitempty"`
+	HasHumanLinks bool   `json:"has_human_links"`
+}
+
+type Client struct {
+	baseURL    string
+	httpClient *http.Client
+	minGap     time.Duration
+
+	mu      sync.Mutex
+	lastReq time.Time
+}
+
+func NewClient(baseURL string, timeout time.Duration, minGap time.Duration) *Client {
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = "https://musicbrainz.org"
+	}
+	if timeout <= 0 {
+		timeout = 2500 * time.Millisecond
+	}
+	return &Client{
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		httpClient: &http.Client{Timeout: timeout},
+		minGap:     minGap,
+	}
+}
+
+func (c *Client) waitRateLimit(ctx context.Context) error {
+	if c.minGap <= 0 {
+		return nil
+	}
+	c.mu.Lock()
+	now := time.Now()
+	next := c.lastReq.Add(c.minGap)
+	if now.Before(next) {
+		wait := time.Until(next)
+		c.lastReq = next
+		c.mu.Unlock()
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
+	c.lastReq = now
+	c.mu.Unlock()
+	return nil
+}
+
+type searchResponse struct {
+	Artists []struct {
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		Score    int    `json:"score"`
+		LifeSpan struct {
+			Begin string `json:"begin"`
+		} `json:"life-span"`
+	} `json:"artists"`
+}
+
+type releaseGroupsResponse struct {
+	ReleaseGroups []struct {
+		FirstReleaseDate string `json:"first-release-date"`
+	} `json:"release-groups"`
+}
+
+type artistDetailResponse struct {
+	Relations []struct {
+		URL struct {
+			Resource string `json:"resource"`
+		} `json:"url"`
+	} `json:"relations"`
+}
+
+func (c *Client) LookupArtist(ctx context.Context, artist string) (HumanEvidence, error) {
+	escaped := strings.ReplaceAll(strings.TrimSpace(artist), `"`, `\"`)
+	if escaped == "" {
+		return HumanEvidence{}, nil
+	}
+	q := url.QueryEscape(fmt.Sprintf(`artist:"%s"`, escaped))
+	var sr searchResponse
+	if err := c.getJSON(ctx, "/ws/2/artist/?query="+q+"&fmt=json&limit=5", &sr); err != nil {
+		return HumanEvidence{}, err
+	}
+
+	target := strings.ToLower(strings.TrimSpace(artist))
+	var bestMBID, bestName string
+	var earliest int
+	for _, a := range sr.Artists {
+		if a.Score < 95 {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(a.Name)) != target {
+			continue
+		}
+		bestMBID = a.ID
+		bestName = a.Name
+		if y := parseYear(a.LifeSpan.Begin); y > 0 {
+			earliest = y
+		}
+		break
+	}
+	if bestMBID == "" {
+		return HumanEvidence{}, nil
+	}
+
+	ev := HumanEvidence{
+		Found:        true,
+		MBID:         bestMBID,
+		MatchedName:  bestName,
+		EarliestYear: earliest,
+	}
+
+	// Best-effort release-group earliest year if life-span.begin was absent or recent.
+	if ev.EarliestYear == 0 || ev.EarliestYear >= 2023 {
+		var rg releaseGroupsResponse
+		if err := c.getJSON(ctx, "/ws/2/release-group?artist="+url.QueryEscape(bestMBID)+"&fmt=json&limit=25", &rg); err == nil {
+			for _, g := range rg.ReleaseGroups {
+				if y := parseYear(g.FirstReleaseDate); y > 0 && (ev.EarliestYear == 0 || y < ev.EarliestYear) {
+					ev.EarliestYear = y
+				}
+			}
+		}
+	}
+
+	// Best-effort URL relations check for established human music platforms.
+	var detail artistDetailResponse
+	if err := c.getJSON(ctx, "/ws/2/artist/"+url.QueryEscape(bestMBID)+"?inc=url-rels&fmt=json", &detail); err == nil {
+		for _, rel := range detail.Relations {
+			u := strings.ToLower(rel.URL.Resource)
+			if strings.Contains(u, "bandcamp.com") ||
+				strings.Contains(u, "discogs.com") ||
+				strings.Contains(u, "setlist.fm") ||
+				strings.Contains(u, "wikidata.org") {
+				ev.HasHumanLinks = true
+				break
+			}
+		}
+	}
+
+	return ev, nil
+}
+
+func (c *Client) getJSON(ctx context.Context, path string, out any) error {
+	if err := c.waitRateLimit(ctx); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", defaultUserAgent)
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("musicbrainz HTTP %d", resp.StatusCode)
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func parseYear(date string) int {
+	date = strings.TrimSpace(date)
+	if len(date) < 4 {
+		return 0
+	}
+	y, err := strconv.Atoi(date[:4])
+	if err != nil || y < 1900 || y > 2100 {
+		return 0
+	}
+	return y
+}
