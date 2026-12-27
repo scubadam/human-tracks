@@ -1,0 +1,159 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: PII & Secrets Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Run Hygiene & Version Parity Checks
+        run: ./scripts/ci-run.sh hygiene
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  devcontainer-backend-integration:
+    name: DevContainer Backend & Mock Ecosystem Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Start Mock Ecosystem & Backend DevContainer
+        run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml up -d --build mock-ecosystem backend
+
+      - name: Run Hygiene Check Inside DevContainer
+        run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml exec -T backend ./scripts/ci-run.sh hygiene
+
+      - name: Run govulncheck Inside DevContainer
+        run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml exec -T backend go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: Run Backend Tests, Static Builds, Web UI & Helm Lint Inside DevContainer
+        run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml exec -T backend ./scripts/ci-run.sh backend
+
+      - name: Run Live Multi-Service Integration Tests Against mock-ecosystem
+        run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml exec -T backend ./scripts/ci-run.sh integration
+
+      - name: Dump mock-ecosystem Logs on Failure
+        if: failure()
+        run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml logs mock-ecosystem
+
+      - name: Tear Down DevContainer Compose Stack
+        if: always()
+        run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml down -v
+
+  devcontainer-android:
+    name: DevContainer Android Unit Tests, Lint & Debug APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Load DevContainer Image Config
+        id: env
+        run: |
+          set -a
+          source .devcontainer/.env
+          set +a
+          echo "ANDROID_BASE_IMAGE=${ANDROID_BASE_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_CMDLINE_TOOLS_REV=${ANDROID_CMDLINE_TOOLS_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Android DevContainer Image
+        uses: docker/build-push-action@v7
+        with:
+          context: .devcontainer
+          file: .devcontainer/Dockerfile.android
+          tags: human-tracks-android-dev:ci
+          load: true
+          build-args: |
+            ANDROID_BASE_IMAGE=${{ steps.env.outputs.ANDROID_BASE_IMAGE }}
+            ANDROID_COMPILE_SDK=${{ steps.env.outputs.ANDROID_COMPILE_SDK }}
+            ANDROID_BUILD_TOOLS=${{ steps.env.outputs.ANDROID_BUILD_TOOLS }}
+            ANDROID_CMDLINE_TOOLS_REV=${{ steps.env.outputs.ANDROID_CMDLINE_TOOLS_REV }}
+          cache-from: type=gha,scope=devcontainer-android
+          cache-to: type=gha,mode=max,scope=devcontainer-android
+
+      - name: Run Android Tests, Lint & Assemble Debug APK Inside DevContainer
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/workspace" \
+            -v human-tracks-gradle-cache:/root/.gradle \
+            human-tracks-android-dev:ci \
+            ./scripts/ci-run.sh android
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: human-tracks-debug-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 14
+
+  devcontainer-fullstack-build:
+    name: DevContainer Full-Stack Image Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Load DevContainer Image Config
+        id: env
+        run: |
+          set -a
+          source .devcontainer/.env
+          set +a
+          echo "GO_DEV_IMAGE=${GO_DEV_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_BASE_IMAGE=${ANDROID_BASE_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "NODE_VERSION=${NODE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "HELM_VERSION=${HELM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_CMDLINE_TOOLS_REV=${ANDROID_CMDLINE_TOOLS_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Full-Stack DevContainer Image
+        uses: docker/build-push-action@v7
+        with:
+          context: .devcontainer
+          file: .devcontainer/Dockerfile.fullstack
+          tags: human-tracks-fullstack-dev:ci
+          load: true
+          build-args: |
+            GO_DEV_IMAGE=${{ steps.env.outputs.GO_DEV_IMAGE }}
+            ANDROID_BASE_IMAGE=${{ steps.env.outputs.ANDROID_BASE_IMAGE }}
+            NODE_VERSION=${{ steps.env.outputs.NODE_VERSION }}
+            HELM_VERSION=${{ steps.env.outputs.HELM_VERSION }}
+            ANDROID_COMPILE_SDK=${{ steps.env.outputs.ANDROID_COMPILE_SDK }}
+            ANDROID_BUILD_TOOLS=${{ steps.env.outputs.ANDROID_BUILD_TOOLS }}
+            ANDROID_CMDLINE_TOOLS_REV=${{ steps.env.outputs.ANDROID_CMDLINE_TOOLS_REV }}
+          cache-from: type=gha,scope=devcontainer-fullstack
+          cache-to: type=gha,mode=max,scope=devcontainer-fullstack
+
+      - name: Smoke Test Full-Stack Toolchain
+        run: |
+          docker run --rm human-tracks-fullstack-dev:ci \
+            bash -lc "go version && javac -version && node -v && helm version && sdkmanager --version"

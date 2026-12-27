@@ -1,0 +1,12 @@
+.git
+.github
+android
+data
+tests
+*.md
+.env
+.env.*
+config.local.yaml
+config.yaml
+scripts
+charts

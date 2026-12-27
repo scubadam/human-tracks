@@ -1,0 +1,50 @@
+ARG GO_DEV_IMAGE=golang:1.27-bookworm
+ARG ANDROID_BASE_IMAGE=eclipse-temurin:21-jdk-noble
+
+FROM ${GO_DEV_IMAGE} AS go-dist
+
+FROM ${ANDROID_BASE_IMAGE}
+
+ARG NODE_VERSION=v22.14.0
+ARG HELM_VERSION=v3.17.1
+ARG ANDROID_COMPILE_SDK=35
+ARG ANDROID_BUILD_TOOLS=35.0.0
+ARG ANDROID_CMDLINE_TOOLS_REV=11076708
+
+COPY --from=go-dist /usr/local/go /usr/local/go
+
+ENV GOPATH=/go \
+    ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    PATH="/usr/local/go/bin:/go/bin:/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl unzip git bash xz-utils jq gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    mkdir -p /go/bin /go/pkg/mod; \
+    DPKG_ARCH="$(dpkg --print-architecture)"; \
+    case "$DPKG_ARCH" in \
+      amd64) NODE_ARCH="x64" ;; \
+      arm64) NODE_ARCH="arm64" ;; \
+      *) echo "Unsupported arch: $DPKG_ARCH"; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" \
+      | tar -xJ -C /usr/local --strip-components=1; \
+    curl -fsSL "https://get.helm.sh/helm-${HELM_VERSION}-linux-${DPKG_ARCH}.tar.gz" \
+      | tar -xz -C /tmp; \
+    mv "/tmp/linux-${DPKG_ARCH}/helm" /usr/local/bin/helm; \
+    rm -rf "/tmp/linux-${DPKG_ARCH}"; \
+    mkdir -p /opt/android-sdk/cmdline-tools /tmp/cmdline-extract; \
+    curl -fsSL -o /tmp/cmdline-tools.zip \
+      "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS_REV}_latest.zip"; \
+    unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-extract; \
+    mv /tmp/cmdline-extract/cmdline-tools /opt/android-sdk/cmdline-tools/latest; \
+    rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-extract; \
+    (yes || true) | sdkmanager --licenses >/dev/null; \
+    sdkmanager "platform-tools" "platforms;android-${ANDROID_COMPILE_SDK}" "build-tools;${ANDROID_BUILD_TOOLS}"
+
+RUN git config --system --add safe.directory /workspace
+
+WORKDIR /workspace

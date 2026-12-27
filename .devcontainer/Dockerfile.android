@@ -1,0 +1,28 @@
+ARG ANDROID_BASE_IMAGE=eclipse-temurin:21-jdk-noble
+FROM ${ANDROID_BASE_IMAGE}
+
+ARG ANDROID_COMPILE_SDK=35
+ARG ANDROID_BUILD_TOOLS=35.0.0
+ARG ANDROID_CMDLINE_TOOLS_REV=11076708
+
+ENV ANDROID_HOME=/opt/android-sdk \
+    ANDROID_SDK_ROOT=/opt/android-sdk \
+    PATH="/opt/android-sdk/cmdline-tools/latest/bin:/opt/android-sdk/platform-tools:${PATH}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl unzip git bash \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN set -eux; \
+    mkdir -p /opt/android-sdk/cmdline-tools /tmp/cmdline-extract; \
+    curl -fsSL -o /tmp/cmdline-tools.zip \
+      "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_CMDLINE_TOOLS_REV}_latest.zip"; \
+    unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-extract; \
+    mv /tmp/cmdline-extract/cmdline-tools /opt/android-sdk/cmdline-tools/latest; \
+    rm -rf /tmp/cmdline-tools.zip /tmp/cmdline-extract; \
+    (yes || true) | sdkmanager --licenses >/dev/null; \
+    sdkmanager "platform-tools" "platforms;android-${ANDROID_COMPILE_SDK}" "build-tools;${ANDROID_BUILD_TOOLS}"
+
+RUN git config --system --add safe.directory /workspace
+
+WORKDIR /workspace

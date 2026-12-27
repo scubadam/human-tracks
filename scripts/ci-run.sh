@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+if [[ -n "${NODE_BIN:-}" && -d "${NODE_BIN}" ]]; then
+  export PATH="${NODE_BIN}:${PATH}"
+fi
+
+TASK="${1:-all}"
+
+run_hygiene() {
+  echo "=== [hygiene] PII/secrets scan & version parity ==="
+  ./scripts/check-no-pii-secrets.sh
+
+  if [[ -f ".devcontainer/.env" ]]; then
+    # shellcheck disable=SC1091
+    source .devcontainer/.env
+    if ! grep -q "${GO_DEV_IMAGE}" Dockerfile; then
+      echo "FAIL: Dockerfile does not match GO_DEV_IMAGE=${GO_DEV_IMAGE} in .devcontainer/.env"
+      exit 1
+    fi
+    if ! grep -q "compileSdk = ${ANDROID_COMPILE_SDK}" android/app/build.gradle.kts; then
+      echo "FAIL: android/app/build.gradle.kts compileSdk does not match ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK}"
+      exit 1
+    fi
+    echo "Version parity check PASSED (${GO_DEV_IMAGE}, Android SDK ${ANDROID_COMPILE_SDK})."
+  fi
+}
+
+run_backend() {
+  echo "=== [backend] Go unit/E2E tests (-race), static builds, Web UI JS tests, Helm lint ==="
+  go test -v -race ./...
+
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/human-tracks-amd64 ./cmd/human-tracks
+  CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o /tmp/human-tracks-arm64 ./cmd/human-tracks
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /tmp/mock-ecosystem-amd64 ./cmd/mock-ecosystem
+  ls -lh /tmp/human-tracks-amd64 /tmp/human-tracks-arm64 /tmp/mock-ecosystem-amd64
+  rm -f /tmp/human-tracks-amd64 /tmp/human-tracks-arm64 /tmp/mock-ecosystem-amd64
+
+  node --test web/static/app_test.mjs
+  helm lint charts/human-tracks
+}
+
+run_integration() {
+  echo "=== [integration] Live multi-service ecosystem integration tests ==="
+  go test -tags=integration -v -race ./tests/integration/...
+}
+
+detect_java_home() {
+  if [[ -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/javac" ]]; then
+    echo "$JAVA_HOME"
+    return
+  fi
+  for candidate in \
+    /usr/lib/jvm/temurin-21* \
+    /usr/lib/jvm/java-21* \
+    /usr/lib/jvm/java-17*; do
+    if [[ -d "$candidate" && -x "$candidate/bin/javac" ]]; then
+      echo "$candidate"
+      return
+    fi
+  done
+  if command -v javac >/dev/null 2>&1; then
+    dirname "$(dirname "$(readlink -f "$(command -v javac)")")"
+  fi
+}
+
+detect_android_home() {
+  for candidate in \
+    "${ANDROID_HOME:-}" \
+    "${ANDROID_SDK_ROOT:-}" \
+    "/opt/android-sdk" \
+    "${HOME}/.local/share/android-sdk"; do
+    if [[ -n "$candidate" && -d "$candidate" ]]; then
+      echo "$candidate"
+      return
+    fi
+  done
+}
+
+run_android() {
+  echo "=== [android] Kotlin unit tests, Robolectric tests, Lint & Debug APK ==="
+  local jh ah
+  jh="$(detect_java_home)"
+  if [[ -z "$jh" ]]; then
+    echo "FAIL: No JDK containing bin/javac found."
+    exit 1
+  fi
+  ah="$(detect_android_home)"
+  if [[ -z "$ah" ]]; then
+    echo "FAIL: No Android SDK directory found."
+    exit 1
+  fi
+  export JAVA_HOME="$jh"
+  export PATH="${JAVA_HOME}/bin:${PATH}"
+  export ANDROID_HOME="$ah"
+  export ANDROID_SDK_ROOT="$ah"
+
+  (cd android && ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug)
+  ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+}
+
+case "$TASK" in
+  hygiene)
+    run_hygiene
+    ;;
+  backend)
+    run_backend
+    ;;
+  integration)
+    run_integration
+    ;;
+  android)
+    run_android
+    ;;
+  all)
+    run_hygiene
+    run_backend
+    run_integration
+    run_android
+    ;;
+  *)
+    echo "Usage: $0 {hygiene|backend|integration|android|all}"
+    exit 2
+    ;;
+esac

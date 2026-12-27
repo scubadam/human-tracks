@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>human-tracks — Music Authenticity Guard</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>human-tracks</h1>
+      <p class="subtitle">Local-first AI music filter for Android Auto, YouTube Music, Google Home Cast &amp; Home Assistant</p>
+    </div>
+    <button id="sync-feeds-btn" class="btn btn-primary" type="button">Sync Feeds</button>
+  </header>
+
+  <main class="container">
+    <section class="grid-cards" id="status-cards">
+      <article class="card">
+        <div class="card-label">Detection Mode</div>
+        <div class="card-value" id="stat-mode">—</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Blocklist Artists</div>
+        <div class="card-value" id="stat-artists">0</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Blocklist Channels</div>
+        <div class="card-value" id="stat-channels">0</div>
+      </article>
+      <article class="card">
+        <div class="card-label">Cast / HA Watchers</div>
+        <div class="card-value" id="stat-watchers">—</div>
+      </article>
+    </section>
+
+    <section class="panel">
+      <h2>Test Any Artist or Track</h2>
+      <form id="check-form" class="form-row">
+        <input id="check-artist" type="text" placeholder="Artist name (e.g., Radiohead or suspected AI artist)" required>
+        <input id="check-title" type="text" placeholder="Track title (optional)">
+        <input id="check-channel" type="text" placeholder="Channel ID / @handle (optional)">
+        <button class="btn btn-primary" type="submit">Check</button>
+      </form>
+      <div id="check-result" class="result-box hidden"></div>
+    </section>
+
+    <section class="two-col">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Allow &amp; Block Lists</h2>
+        </div>
+        <form id="list-form" class="form-row">
+          <select id="list-target">
+            <option value="allow">Allowlist</option>
+            <option value="block">Blocklist</option>
+          </select>
+          <select id="list-kind">
+            <option value="artist">Artist</option>
+            <option value="channel_id">Channel ID / @handle</option>
+            <option value="pattern">Regex Pattern</option>
+          </select>
+          <input id="list-value" type="text" placeholder="Enter artist, UC..., @handle, or regex" required>
+          <button class="btn" type="submit">Add</button>
+        </form>
+        <div class="lists-grid">
+          <div>
+            <h3>Allowed</h3>
+            <ul id="allow-list" class="chip-list"></ul>
+          </div>
+          <div>
+            <h3>Blocked</h3>
+            <ul id="block-list" class="chip-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Policy Settings</h2>
+        <form id="policy-form" class="stack-form">
+          <label>
+            Mode
+            <select id="pol-mode">
+              <option value="conservative">Conservative (positive AI signals only)</option>
+              <option value="strict">Strict (require verified human footprint)</option>
+              <option value="blocklist_only">Blocklist Only (100% offline checks)</option>
+            </select>
+          </label>
+          <label>
+            Default Action
+            <select id="pol-action">
+              <option value="skip_only">Skip only</option>
+              <option value="thumbs_down_and_skip">Thumbs-down &amp; skip (Android)</option>
+            </select>
+          </label>
+          <label>
+            Min Community Feed Score
+            <input id="pol-score" type="number" min="1" max="50" value="6">
+          </label>
+          <label class="checkbox-row">
+            <input id="pol-homonyms" type="checkbox">
+            Protect pre-cutoff established human homonyms
+          </label>
+          <label class="checkbox-row">
+            <input id="pol-disclosure" type="checkbox">
+            Skip tracks/channels disclosing generative AI
+          </label>
+          <button class="btn btn-primary" type="submit">Save Policy</button>
+          <span id="policy-status" class="muted"></span>
+        </form>
+      </section>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Recent Activity</h2>
+        <button id="clear-history-btn" class="btn btn-danger" type="button">Clear History</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Source</th>
+              <th>Artist / Track</th>
+              <th>Verdict</th>
+              <th>Rule</th>
+              <th>Override</th>
+            </tr>
+          </thead>
+          <tbody id="history-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
