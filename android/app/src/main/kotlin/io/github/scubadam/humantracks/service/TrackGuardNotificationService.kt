@@ -4,21 +4,27 @@ import android.content.ComponentName
 import android.content.Context
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import io.github.scubadam.humantracks.AppContainer
 import io.github.scubadam.humantracks.engine.ArtistNormalizer
 import io.github.scubadam.humantracks.engine.HistoryEntry
 import io.github.scubadam.humantracks.engine.TrackInput
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Privacy-first sidecar service:
@@ -29,9 +35,12 @@ import kotlinx.coroutines.launch
 class TrackGuardNotificationService : NotificationListenerService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val callbacks = HashMap<MediaController, MediaController.Callback>()
+
+    // Keyed by stable MediaSession.Token; mutated strictly on mainHandler.
+    private val controllersByToken = HashMap<MediaSession.Token, Pair<MediaController, MediaController.Callback>>()
+    private val lastTrackKeys = ConcurrentHashMap<String, String>()
     private var sessionManager: MediaSessionManager? = null
-    private var lastTrackKeys = HashMap<String, String>()
+    private var policyObserverJob: Job? = null
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
         attachToControllers(controllers.orEmpty())
@@ -42,21 +51,46 @@ class TrackGuardNotificationService : NotificationListenerService() {
         val mgr = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return
         sessionManager = mgr
         val component = ComponentName(this, TrackGuardNotificationService::class.java)
-        runCatching {
-            mgr.addOnActiveSessionsChangedListener(sessionsListener, component, mainHandler)
-            attachToControllers(mgr.getActiveSessions(component))
+        mainHandler.post {
+            runCatching {
+                mgr.addOnActiveSessionsChangedListener(sessionsListener, component, mainHandler)
+                attachToControllers(mgr.getActiveSessions(component))
+            }.onFailure { err ->
+                Log.w(TAG, "Failed to register active media session listener", err)
+            }
+        }
+        policyObserverJob?.cancel()
+        policyObserverJob = serviceScope.launch {
+            AppContainer.get(this@TrackGuardNotificationService).policy
+                .map { it.monitoredPackages }
+                .distinctUntilChanged()
+                .collect {
+                    mainHandler.post {
+                        runCatching {
+                            attachToControllers(sessionManager?.getActiveSessions(component).orEmpty())
+                        }.onFailure { err ->
+                            Log.w(TAG, "Failed to refresh media sessions after policy change", err)
+                        }
+                    }
+                }
         }
     }
 
     override fun onListenerDisconnected() {
         super.onListenerDisconnected()
-        sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
-        detachAll()
+        policyObserverJob?.cancel()
+        mainHandler.post {
+            runCatching { sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener) }
+            detachAll()
+        }
     }
 
     override fun onDestroy() {
-        detachAll()
-        sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener)
+        policyObserverJob?.cancel()
+        mainHandler.post {
+            runCatching { sessionManager?.removeOnActiveSessionsChangedListener(sessionsListener) }
+            detachAll()
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -66,35 +100,39 @@ class TrackGuardNotificationService : NotificationListenerService() {
 
     private fun attachToControllers(controllers: List<MediaController>) {
         val allowed = AppContainer.get(this).policy.value.monitoredPackages
-        val activeSet = controllers.filter { pkg ->
-            allowed.contains("*") || allowed.contains(pkg.packageName)
+        val activeSet = controllers.filter { ctrl ->
+            allowed.contains("*") || allowed.contains(ctrl.packageName)
         }
+        val activeTokens = activeSet.map { it.sessionToken }.toSet()
 
-        // Remove stale callbacks.
-        val iter = callbacks.entries.iterator()
+        val iter = controllersByToken.entries.iterator()
         while (iter.hasNext()) {
-            val (controller, cb) = iter.next()
-            if (activeSet.none { it.sessionToken == controller.sessionToken }) {
-                runCatching { controller.unregisterCallback(cb) }
+            val (token, pair) = iter.next()
+            if (token !in activeTokens) {
+                runCatching { pair.first.unregisterCallback(pair.second) }
                 iter.remove()
             }
         }
 
         for (controller in activeSet) {
-            if (callbacks.keys.any { it.sessionToken == controller.sessionToken }) continue
+            if (controllersByToken.containsKey(controller.sessionToken)) continue
             val cb = object : MediaController.Callback() {
                 override fun onMetadataChanged(metadata: MediaMetadata?) {
                     handleTrack(controller, metadata)
                 }
 
                 override fun onPlaybackStateChanged(state: PlaybackState?) {
-                    if (state?.state == PlaybackState.STATE_PLAYING) {
-                        handleTrack(controller, controller.metadata)
+                    when (state?.state) {
+                        PlaybackState.STATE_PLAYING -> handleTrack(controller, controller.metadata)
+                        PlaybackState.STATE_STOPPED,
+                        PlaybackState.STATE_PAUSED,
+                        PlaybackState.STATE_NONE -> lastTrackKeys.remove(controller.packageName)
+                        else -> Unit
                     }
                 }
             }
             controller.registerCallback(cb, mainHandler)
-            callbacks[controller] = cb
+            controllersByToken[controller.sessionToken] = controller to cb
             handleTrack(controller, controller.metadata)
         }
     }
@@ -111,7 +149,7 @@ class TrackGuardNotificationService : NotificationListenerService() {
         val split = ArtistNormalizer.splitArtists(rawArtist, rawTitle, rawSub)
         if (split.primary.isEmpty() && split.inferredTitle.isEmpty()) return
 
-        val trackKey = "${ArtistNormalizer.artistKey(split.primary)}::${split.inferredTitle.lowercase()}"
+        val trackKey = computeTrackKey(rawArtist, rawTitle, rawSub)
         val pkg = controller.packageName
         if (lastTrackKeys[pkg] == trackKey) return
         lastTrackKeys[pkg] = trackKey
@@ -120,55 +158,84 @@ class TrackGuardNotificationService : NotificationListenerService() {
         container.updateNowPlaying("${split.primary} — ${split.inferredTitle}")
 
         serviceScope.launch {
-            val policy = container.policy.value
-            val verdict = container.engine.evaluate(
-                TrackInput(
-                    artist = rawArtist,
-                    title = rawTitle,
-                    album = rawAlbum,
-                    subtitle = rawSub,
-                    source = "android_auto",
-                    deviceName = pkg
-                ),
-                policy
-            )
-
-            var didSkip = false
-            if (verdict.verdict == "SKIP") {
-                val (allowed, _) = container.engine.guard.allowSkip(
-                    deviceId = pkg,
-                    trackKey = trackKey,
-                    dedupSeconds = policy.skipDedupSeconds,
-                    maxConsecutive = policy.maxConsecutiveSkips,
-                    cooldownSeconds = policy.cooldownSeconds
+            runCatching {
+                val policy = container.policy.value
+                val verdict = container.engine.evaluate(
+                    TrackInput(
+                        artist = rawArtist,
+                        title = rawTitle,
+                        album = rawAlbum,
+                        subtitle = rawSub,
+                        source = "android_auto",
+                        deviceName = pkg
+                    ),
+                    policy
                 )
-                if (allowed) {
-                    didSkip = true
-                    MediaControllerDispatcher.dispatch(
-                        transport = AndroidPlaybackTransport(controller),
-                        action = policy.skipAction
+
+                var didSkip = false
+                if (verdict.verdict == "SKIP") {
+                    // Abort if playback moved on while evaluating asynchronously so we never skip the wrong song.
+                    if (!isSameCurrentTrack(controller, trackKey)) {
+                        Log.d(TAG, "Skipping stale verdict for $trackKey; track already changed")
+                        return@runCatching
+                    }
+                    val (allowed, _) = container.engine.guard.allowSkip(
+                        deviceId = pkg,
+                        trackKey = trackKey,
+                        dedupSeconds = policy.skipDedupSeconds,
+                        maxConsecutive = policy.maxConsecutiveSkips,
+                        cooldownSeconds = policy.cooldownSeconds
                     )
+                    if (allowed) {
+                        MediaControllerDispatcher.dispatch(
+                            transport = AndroidPlaybackTransport(controller),
+                            action = policy.skipAction
+                        )
+                        didSkip = true
+                    }
                 }
-            }
 
-            container.recordHistory(
-                HistoryEntry(
-                    timestampMs = System.currentTimeMillis(),
-                    packageName = pkg,
-                    artist = verdict.artist.ifBlank { split.primary },
-                    title = verdict.title.ifBlank { split.inferredTitle },
-                    verdict = verdict.verdict,
-                    matchedRule = verdict.matchedRule,
-                    skipped = didSkip
+                container.recordHistory(
+                    HistoryEntry(
+                        timestampMs = System.currentTimeMillis(),
+                        packageName = pkg,
+                        artist = verdict.artist.ifBlank { split.primary },
+                        title = verdict.title.ifBlank { split.inferredTitle },
+                        verdict = verdict.verdict,
+                        matchedRule = verdict.matchedRule,
+                        skipped = didSkip
+                    )
                 )
-            )
+            }.onFailure { err ->
+                Log.w(TAG, "Error handling media track event for $pkg", err)
+            }
         }
     }
 
+    private fun isSameCurrentTrack(controller: MediaController, expectedTrackKey: String): Boolean {
+        val md = runCatching { controller.metadata }.getOrNull() ?: return false
+        val artist = md.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ?: md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+            ?: ""
+        val title = md.getString(MediaMetadata.METADATA_KEY_TITLE) ?: ""
+        val sub = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE) ?: ""
+        return computeTrackKey(artist, title, sub) == expectedTrackKey
+    }
+
     private fun detachAll() {
-        for ((controller, cb) in callbacks) {
-            runCatching { controller.unregisterCallback(cb) }
+        for ((_, pair) in controllersByToken) {
+            runCatching { pair.first.unregisterCallback(pair.second) }
         }
-        callbacks.clear()
+        controllersByToken.clear()
+        lastTrackKeys.clear()
+    }
+
+    companion object {
+        private const val TAG = "TrackGuardService"
+
+        internal fun computeTrackKey(rawArtist: String, rawTitle: String, rawSub: String): String {
+            val split = ArtistNormalizer.splitArtists(rawArtist, rawTitle, rawSub)
+            return "${ArtistNormalizer.artistKey(split.primary)}::${split.inferredTitle.lowercase()}"
+        }
     }
 }

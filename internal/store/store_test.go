@@ -28,6 +28,25 @@ func TestStorePersistenceAndCacheInvalidation(t *testing.T) {
 		t.Fatal("expected cache entry for 'echo band' to be invalidated on allowlist add")
 	}
 
+	// Regression: invalid regex, empty normalized key, and unrelated short-name invalidation.
+	if err := s.ModifyList("block", true, "pattern", "[unclosed"); err == nil {
+		t.Fatal("expected error for invalid regex pattern")
+	}
+	if err := s.ModifyList("block", true, "artist", " - Topic "); err == nil {
+		t.Fatal("expected error for empty normalized artist key")
+	}
+	s.PutCached("rainbow", CachedVerdict{Verdict: "ALLOW", ArtistKey: "rainbow"})
+	s.PutCached("ai", CachedVerdict{Verdict: "ALLOW", ArtistKey: "ai"})
+	if err := s.ModifyList("block", true, "artist", "ai"); err != nil {
+		t.Fatalf("ModifyList short artist error = %v", err)
+	}
+	if _, ok := s.GetCached("rainbow"); !ok {
+		t.Fatal("exact cache invalidation must not evict unrelated 'rainbow' when blocking 'ai'")
+	}
+	if _, ok := s.GetCached("ai"); ok {
+		t.Fatal("expected 'ai' cache entry evicted")
+	}
+
 	s.AppendHistory(HistoryEntry{Artist: "Echo Band", Verdict: "ALLOW", Action: "none", MatchedRule: "user_allowlist"})
 
 	// Reopen from disk to verify atomic persistence.

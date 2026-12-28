@@ -69,10 +69,14 @@ func (w *Watcher) Start(ctx context.Context) {
 	}
 	backoff := 2 * time.Second
 	for {
+		started := time.Now()
 		err := w.runSession(ctx)
 		w.setConnected(false, err)
 		if ctx.Err() != nil {
 			return
+		}
+		if time.Since(started) > 60*time.Second {
+			backoff = 2 * time.Second
 		}
 		w.logger.Warn("home assistant websocket disconnected, retrying", "err", err)
 		select {
@@ -100,33 +104,42 @@ func (w *Watcher) runSession(ctx context.Context) error {
 	defer conn.Close(websocket.StatusNormalClosure, "shutdown")
 	conn.SetReadLimit(16 << 20)
 
-	// Expect auth_required.
+	// Expect auth_required and require auth_ok before marking connected.
 	var authMsg struct {
 		Type string `json:"type"`
 	}
 	if err := readJSON(ctx, conn, &authMsg); err != nil {
 		return err
 	}
-	if authMsg.Type == "auth_required" {
-		if err := writeJSON(ctx, conn, map[string]any{
-			"type":         "auth",
-			"access_token": w.cfg.Token,
-		}); err != nil {
-			return err
-		}
-		if err := readJSON(ctx, conn, &authMsg); err != nil {
-			return err
-		}
-		if authMsg.Type != "auth_ok" {
-			return fmt.Errorf("home assistant auth failed: %s", authMsg.Type)
-		}
+	if authMsg.Type != "auth_required" {
+		return fmt.Errorf("unexpected home assistant handshake message: %q", authMsg.Type)
+	}
+	if err := writeJSON(ctx, conn, map[string]any{
+		"type":         "auth",
+		"access_token": w.cfg.Token,
+	}); err != nil {
+		return err
+	}
+	if err := readJSON(ctx, conn, &authMsg); err != nil {
+		return err
+	}
+	if authMsg.Type != "auth_ok" {
+		return fmt.Errorf("home assistant auth failed: %s", authMsg.Type)
 	}
 
 	w.setConnected(true, nil)
+	var writeMu sync.Mutex
+	var evalWG sync.WaitGroup
+	defer evalWG.Wait()
+	safeWrite := func(payload any) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeJSON(ctx, conn, payload)
+	}
 
 	// Subscribe to state_changed events and fetch current states.
 	subID := w.msgID.Add(1)
-	if err := writeJSON(ctx, conn, map[string]any{
+	if err := safeWrite(map[string]any{
 		"id":         subID,
 		"type":       "subscribe_events",
 		"event_type": "state_changed",
@@ -134,7 +147,7 @@ func (w *Watcher) runSession(ctx context.Context) error {
 		return err
 	}
 	statesID := w.msgID.Add(1)
-	if err := writeJSON(ctx, conn, map[string]any{
+	if err := safeWrite(map[string]any{
 		"id":   statesID,
 		"type": "get_states",
 	}); err != nil {
@@ -163,12 +176,12 @@ func (w *Watcher) runSession(ctx context.Context) error {
 				var states []entityState
 				if json.Unmarshal(env.Result, &states) == nil {
 					for _, st := range states {
-						w.evaluateState(ctx, conn, st)
+						w.evaluateState(ctx, &evalWG, safeWrite, st)
 					}
 				}
 			}
 		case "event":
-			w.evaluateState(ctx, conn, env.Event.Data.NewState)
+			w.evaluateState(ctx, &evalWG, safeWrite, env.Event.Data.NewState)
 		}
 	}
 }
@@ -185,7 +198,7 @@ type entityState struct {
 	} `json:"attributes"`
 }
 
-func (w *Watcher) evaluateState(ctx context.Context, conn *websocket.Conn, st entityState) {
+func (w *Watcher) evaluateState(ctx context.Context, evalWG *sync.WaitGroup, safeWrite func(any) error, st entityState) {
 	if st.EntityID == "" || !w.matchesEntity(st.EntityID) {
 		return
 	}
@@ -224,30 +237,42 @@ func (w *Watcher) evaluateState(ctx context.Context, conn *websocket.Conn, st en
 		Source:     "home_assistant",
 		DeviceName: deviceName,
 	}
-	res := w.eng.Check(ctx, tr)
-	if res.Verdict != engine.VerdictSkip {
-		return
-	}
 
-	pol := w.store.Policy()
-	if ok, reason := w.eng.Guard().AllowSkip("ha:"+st.EntityID, trackKey, pol.SkipDedupSeconds, pol.MaxConsecutiveSkips, pol.CooldownSeconds); !ok {
-		w.logger.Info("HA skip suppressed by guard", "entity", st.EntityID, "artist", res.Artist, "reason", reason)
-		return
-	}
+	// Offload evaluation so slow external lookups never stall the WebSocket reader loop.
+	evalWG.Add(1)
+	go func() {
+		defer evalWG.Done()
+		res := w.eng.Check(ctx, tr)
+		if res.Verdict != engine.VerdictSkip {
+			return
+		}
+		w.mu.Lock()
+		stillPlaying := w.lastTracks[st.EntityID] == trackKey
+		w.mu.Unlock()
+		if !stillPlaying || ctx.Err() != nil {
+			return
+		}
 
-	err := writeJSON(ctx, conn, map[string]any{
-		"id":      w.msgID.Add(1),
-		"type":    "call_service",
-		"domain":  "media_player",
-		"service": "media_next_track",
-		"target":  map[string]any{"entity_id": st.EntityID},
-	})
-	if err != nil {
-		w.logger.Warn("HA media_next_track call failed", "entity", st.EntityID, "err", err)
-		return
-	}
-	w.eng.RecordSkipExecuted(tr, res)
-	w.logger.Info("skipping AI track via Home Assistant", "entity", st.EntityID, "artist", res.Artist, "rule", res.MatchedRule)
+		pol := w.store.Policy()
+		if ok, reason := w.eng.Guard().AllowSkip("ha:"+st.EntityID, trackKey, pol.SkipDedupSeconds, pol.MaxConsecutiveSkips, pol.CooldownSeconds); !ok {
+			w.logger.Info("HA skip suppressed by guard", "entity", st.EntityID, "artist", res.Artist, "reason", reason)
+			return
+		}
+
+		err := safeWrite(map[string]any{
+			"id":      w.msgID.Add(1),
+			"type":    "call_service",
+			"domain":  "media_player",
+			"service": "media_next_track",
+			"target":  map[string]any{"entity_id": st.EntityID},
+		})
+		if err != nil {
+			w.logger.Warn("HA media_next_track call failed", "entity", st.EntityID, "err", err)
+			return
+		}
+		w.eng.RecordSkipExecuted(tr, res)
+		w.logger.Info("skipping AI track via Home Assistant", "entity", st.EntityID, "artist", res.Artist, "rule", res.MatchedRule)
+	}()
 }
 
 func (w *Watcher) matchesEntity(entityID string) bool {

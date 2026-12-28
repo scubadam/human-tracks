@@ -11,7 +11,8 @@ PAT_GH_CLASSIC="gh""p_[A-Za-z0-9]{20,}"
 PAT_GH_OAUTH="gh""o_[A-Za-z0-9]{20,}"
 PAT_GH_FINE="github_""pat_[A-Za-z0-9_]{20,}"
 PAT_GOOGLE_API="AI""za[0-9A-Za-z_-]{35}"
-PAT_OPENAI="sk""-[A-Za-z0-9]{20,}"
+PAT_OPENAI="sk""-[A-Za-z0-9_-]{20,}"
+PAT_AWS_KEY="AK""IA[0-9A-Z]{16}"
 PAT_PRIVKEY="-----BEGIN [A-Z ]*""PRIVATE KEY-----"
 PAT_JWT="ey""J[A-Za-z0-9_-]{20,}\."
 
@@ -44,6 +45,7 @@ if (( ${#FILES[@]} > 0 )); then
   check_pattern "GitHub fine-grained token" "$PAT_GH_FINE"
   check_pattern "Google API key" "$PAT_GOOGLE_API"
   check_pattern "API secret key (sk-)" "$PAT_OPENAI"
+  check_pattern "AWS access key" "$PAT_AWS_KEY"
   check_pattern "Private key block" "$PAT_PRIVKEY"
   check_pattern "Hardcoded JWT token" "$PAT_JWT"
   check_pattern "Local user path #1" "$PAT_LOCAL_1"
@@ -57,7 +59,7 @@ fi
 
 # Verify git commit authors/emails if any commits exist (GitHub noreply / Dependabot bot only).
 if git rev-parse --verify HEAD >/dev/null 2>&1; then
-  ALLOWED_EMAIL_RE='^(([0-9]+\+)?[]A-Za-z0-9_.[-]+@users\.noreply\.github\.com|noreply@github\.com)$'
+  ALLOWED_EMAIL_RE='^(([0-9]+\+)?[A-Za-z0-9_.-]+(\[bot\])?@users\.noreply\.github\.com|noreply@github\.com)$'
   while IFS= read -r email; do
     if [[ -n "$email" && ! "$email" =~ $ALLOWED_EMAIL_RE ]]; then
       echo "FAIL [Commit email policy]: unexpected commit email '$email' (must be GitHub noreply)"

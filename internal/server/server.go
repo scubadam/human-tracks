@@ -5,6 +5,8 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io/fs"
+	"log/slog"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -58,7 +60,8 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("GET /api/v1/history", s.handleGetHistory)
 	api.HandleFunc("DELETE /api/v1/history", s.handleDeleteHistory)
 
-	mux.Handle("/api/", s.authMiddleware(api))
+	cop := http.NewCrossOriginProtection()
+	mux.Handle("/api/", cop.Handler(s.authMiddleware(api)))
 	if s.staticFS != nil {
 		mux.Handle("/", http.FileServer(http.FS(s.staticFS)))
 	}
@@ -70,9 +73,23 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {
+	ct := r.Header.Get("Content-Type")
+	if ct == "" {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(ct)
+	if err != nil || mt != "application/json" {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
+		return false
+	}
+	return true
 }
 
 func (s *Server) authMiddleware(next http.Handler) http.Handler {
@@ -95,6 +112,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
+	if !requireJSONContentType(w, r) {
+		return
+	}
 	var in engine.TrackInput
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
@@ -109,7 +129,7 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	var artists, channels int
-	var feedStatuses []feeds.FeedStatus
+	feedStatuses := []feeds.FeedStatus{}
 	if s.feeds != nil {
 		artists, channels = s.feeds.Totals()
 		feedStatuses = s.feeds.Statuses()
@@ -141,6 +161,9 @@ func (s *Server) handleGetPolicy(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handlePutPolicy(w http.ResponseWriter, r *http.Request) {
+	if !requireJSONContentType(w, r) {
+		return
+	}
 	var pol config.PolicyConfig
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&pol); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
@@ -164,6 +187,9 @@ type listMutation struct {
 
 func (s *Server) makeListHandler(target string, add bool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireJSONContentType(w, r) {
+			return
+		}
 		var m listMutation
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&m); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
@@ -188,7 +214,9 @@ func (s *Server) handleFeedSync(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	syncErr := s.feeds.SyncAll(ctx)
-	_ = s.store.SaveFeedSnapshot(s.feeds.ExportSnapshot())
+	if err := s.store.SaveFeedSnapshot(s.feeds.ExportSnapshot()); err != nil {
+		slog.Warn("failed to save feed snapshot", "err", err)
+	}
 	artists, channels := s.feeds.Totals()
 	resp := map[string]any{
 		"feed_artists":  artists,
@@ -213,7 +241,8 @@ func (s *Server) handleGetHistory(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteHistory(w http.ResponseWriter, _ *http.Request) {
 	if err := s.store.ClearHistory(); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		slog.Error("failed to clear history", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to clear history"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "cleared"})

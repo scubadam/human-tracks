@@ -59,3 +59,18 @@ func TestLookupArtistUsesReleaseGroupWhenLifeSpanEmpty(t *testing.T) {
 		t.Errorf("EarliestYear = %d, want 2019", ev.EarliestYear)
 	}
 }
+
+func TestIsTrustedHumanHostRejectsSpoofedSubstrings(t *testing.T) {
+	if !isTrustedHumanHost("https://artist.bandcamp.com/album/test") {
+		t.Error("expected subdomain of bandcamp.com trusted")
+	}
+	if !isTrustedHumanHost("https://discogs.com/artist/123") {
+		t.Error("expected discogs.com trusted")
+	}
+	if isTrustedHumanHost("https://evil.example/?ref=bandcamp.com") {
+		t.Error("spoofed query string must NOT be trusted")
+	}
+	if isTrustedHumanHost("https://notbandcamp.com/") {
+		t.Error("lookalike domain must NOT be trusted")
+	}
+}

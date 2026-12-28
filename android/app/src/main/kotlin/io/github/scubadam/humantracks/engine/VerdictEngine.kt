@@ -1,16 +1,34 @@
 package io.github.scubadam.humantracks.engine
 
+import com.google.re2j.Pattern
+
 class VerdictEngine(
     private val feedProvider: () -> FeedIndex,
     private val musicBrainz: MusicBrainzLookup? = null,
     private val remoteServer: RemoteVerdictSource? = null,
-    val guard: SkipGuard = SkipGuard()
+    val guard: SkipGuard = SkipGuard(),
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val cacheTtlMs: Long = 24L * 60L * 60L * 1000L,
+    private val maxCacheEntries: Int = 512
 ) {
-    private val cache = LinkedHashMap<String, VerdictResult>()
+    private data class CacheEntry(val result: VerdictResult, val cachedAtMs: Long)
+
+    private val cache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean {
+            return size > maxCacheEntries
+        }
+    }
+    private val homonymCache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean {
+            return size > maxCacheEntries
+        }
+    }
+    private val compiledPatterns = LinkedHashMap<String, Pattern>()
 
     @Synchronized
     fun invalidateCache() {
         cache.clear()
+        homonymCache.clear()
     }
 
     suspend fun evaluate(input: TrackInput, policy: PolicyConfig): VerdictResult {
@@ -53,7 +71,7 @@ class VerdictEngine(
             }
         }
 
-        // 4. Explicit AI disclosure tag check.
+        // 4. Explicit AI disclosure tag check (linear-time RE2/J — ReDoS-safe).
         if (policy.skipOnAiDisclosure) {
             val haystack = listOf(input.title, input.album, input.subtitle).joinToString(" ")
             matchRegex(haystack, policy.disclosurePatterns)?.let { pat ->
@@ -68,7 +86,7 @@ class VerdictEngine(
             }
         }
 
-        // 5. Community blocklist check with pre-cutoff human-homonym protection.
+        // 5. Community blocklist check with TTL-cached pre-cutoff human-homonym protection.
         val index = feedProvider()
         if (chanKey.isNotEmpty()) {
             index.lookupChannel(chanKey, policy.minFeedScore)?.let { hit ->
@@ -85,16 +103,33 @@ class VerdictEngine(
         for (candidate in artistsToCheck) {
             val hit = index.lookupArtist(candidate, policy.minFeedScore) ?: continue
             if (policy.protectKnownHumanHomonyms && policy.mode != DetectionMode.BLOCKLIST_ONLY && musicBrainz != null) {
+                val hKey = "${policy.humanCutoffYear}|${ArtistNormalizer.artistKey(candidate)}"
+                getCached(homonymCache, hKey)?.let { cached ->
+                    return cached.copy(artist = split.primary, title = split.inferredTitle, cached = true)
+                }
                 val ev = musicBrainz.lookupArtist(candidate)
-                if (ev.found && ev.earliestYear in 1 until policy.humanCutoffYear) {
-                    return VerdictResult(
-                        split.primary,
-                        split.inferredTitle,
-                        "ALLOW",
-                        "none",
-                        "protected_human_homonym",
-                        listOf("name '$candidate' appears in ${hit.feed}, but MusicBrainz lists artist since ${ev.earliestYear}")
-                    )
+                if (ev != null) {
+                    val res = if (ev.found && ev.earliestYear in 1 until policy.humanCutoffYear) {
+                        VerdictResult(
+                            split.primary,
+                            split.inferredTitle,
+                            "ALLOW",
+                            "none",
+                            "protected_human_homonym",
+                            listOf("name '$candidate' appears in ${hit.feed}, but MusicBrainz lists artist since ${ev.earliestYear}")
+                        )
+                    } else {
+                        VerdictResult(
+                            split.primary,
+                            split.inferredTitle,
+                            "SKIP",
+                            actionOnSkip,
+                            "community_blocklist_artist",
+                            listOf("artist '$candidate' listed in ${hit.feed} (score ${hit.score})")
+                        )
+                    }
+                    putCached(homonymCache, hKey, res)
+                    return res
                 }
             }
             return VerdictResult(
@@ -107,16 +142,18 @@ class VerdictEngine(
             )
         }
 
-        // 6. On-device cache lookup.
+        // 6. On-device TTL/LRU cache lookup.
         val cacheKey = chanKey.ifEmpty { ArtistNormalizer.artistKey(split.primary) }
-        synchronized(cache) {
-            cache[cacheKey]?.let { return it.copy(cached = true) }
-        }
+        getCached(cache, cacheKey)?.let { return it.copy(cached = true) }
 
-        // 7. Live MusicBrainz verification for strict mode.
+        // 7. Live MusicBrainz verification (never cache transient errors).
+        var providerErrored = false
         val result = if (policy.mode != DetectionMode.BLOCKLIST_ONLY && musicBrainz != null && split.primary.isNotEmpty()) {
             val ev = musicBrainz.lookupArtist(split.primary)
-            if (ev.found && ev.earliestYear in 1 until policy.humanCutoffYear) {
+            if (ev == null) {
+                providerErrored = true
+            }
+            if (ev != null && ev.found && ev.earliestYear in 1 until policy.humanCutoffYear) {
                 VerdictResult(
                     split.primary,
                     split.inferredTitle,
@@ -164,12 +201,27 @@ class VerdictEngine(
             )
         }
 
-        synchronized(cache) {
-            if (cacheKey.isNotEmpty()) {
-                cache[cacheKey] = result
-            }
+        if (!providerErrored && cacheKey.isNotEmpty()) {
+            putCached(cache, cacheKey, result)
         }
         return result
+    }
+
+    @Synchronized
+    private fun getCached(map: LinkedHashMap<String, CacheEntry>, key: String): VerdictResult? {
+        if (key.isEmpty()) return null
+        val entry = map[key] ?: return null
+        if (nowMs() - entry.cachedAtMs > cacheTtlMs) {
+            map.remove(key)
+            return null
+        }
+        return entry.result
+    }
+
+    @Synchronized
+    private fun putCached(map: LinkedHashMap<String, CacheEntry>, key: String, result: VerdictResult) {
+        if (key.isEmpty()) return
+        map[key] = CacheEntry(result, nowMs())
     }
 
     private fun matchUserList(
@@ -200,9 +252,18 @@ class VerdictEngine(
         if (text.isBlank()) return null
         for (raw in patterns) {
             if (raw.isBlank()) continue
-            val regex = runCatching { Regex(raw) }.getOrNull() ?: continue
-            if (regex.containsMatchIn(text)) return raw
+            val compiled = compileRe2(raw) ?: continue
+            if (compiled.matcher(text).find()) return raw
         }
         return null
+    }
+
+    @Synchronized
+    private fun compileRe2(raw: String): Pattern? {
+        compiledPatterns[raw]?.let { return it }
+        val pat = runCatching { Pattern.compile(raw) }.getOrNull() ?: return null
+        if (compiledPatterns.size > 256) compiledPatterns.clear()
+        compiledPatterns[raw] = pat
+        return pat
     }
 }

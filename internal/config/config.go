@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -109,7 +110,7 @@ type PrivacyConfig struct {
 // DefaultConfig returns safe conservative defaults requiring zero secrets.
 func DefaultConfig() Config {
 	return Config{
-		Listen:  ":8080",
+		Listen:  "127.0.0.1:8080",
 		DataDir: "./data",
 		Policy: PolicyConfig{
 			Mode:                      ModeConservative,
@@ -280,6 +281,14 @@ func (p PolicyConfig) Validate() error {
 	}
 	if p.HumanCutoffYear < 1900 || p.HumanCutoffYear > 2100 {
 		return fmt.Errorf("policy.human_cutoff_year out of range: %d", p.HumanCutoffYear)
+	}
+	for _, pat := range p.DisclosurePatterns {
+		if strings.TrimSpace(pat) == "" {
+			continue
+		}
+		if _, err := regexp.Compile(pat); err != nil {
+			return fmt.Errorf("invalid policy.disclosure_patterns entry %q: %w", pat, err)
+		}
 	}
 	return nil
 }

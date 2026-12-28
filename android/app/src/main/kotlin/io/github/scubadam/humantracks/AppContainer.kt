@@ -28,12 +28,22 @@ class AppContainer private constructor(context: Context) {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private val feedIndexRef = AtomicReference(FeedIndex.fromEntries(store.loadFeedEntries()))
+    private val feedBySource = store.loadFeedsBySource().toMutableMap()
+    private val feedIndexRef = AtomicReference(FeedIndex.fromEntries(feedBySource.values.flatten()))
+
+    private val mbHttpClient = httpClient.newBuilder()
+        .connectTimeout(2500, TimeUnit.MILLISECONDS)
+        .readTimeout(2500, TimeUnit.MILLISECONDS)
+        .build()
+    private val remoteHttpClient = httpClient.newBuilder()
+        .connectTimeout(1500, TimeUnit.MILLISECONDS)
+        .readTimeout(1500, TimeUnit.MILLISECONDS)
+        .build()
 
     val engine = VerdictEngine(
         feedProvider = { feedIndexRef.get() },
-        musicBrainz = MusicBrainzClient(),
-        remoteServer = RemoteServerClient()
+        musicBrainz = MusicBrainzClient(client = mbHttpClient),
+        remoteServer = RemoteServerClient(client = remoteHttpClient)
     )
 
     private val _policy = MutableStateFlow(store.loadPolicy())
@@ -110,19 +120,24 @@ class AppContainer private constructor(context: Context) {
     fun recordHistory(entry: HistoryEntry) {
         val curPol = _policy.value
         if (!curPol.keepHistory) return
-        val updated = (listOf(entry) + _history.value).take(curPol.maxHistoryEntries)
-        _history.value = updated
+        val updated = synchronized(this) {
+            val next = (listOf(entry) + _history.value).take(curPol.maxHistoryEntries)
+            _history.value = next
+            next
+        }
         store.saveHistory(updated)
     }
 
     fun clearHistory() {
-        _history.value = emptyList()
+        synchronized(this) {
+            _history.value = emptyList()
+        }
         store.clearHistory()
     }
 
     suspend fun syncFeeds(): String = withContext(Dispatchers.IO) {
-        val collected = mutableListOf<FeedEntry>()
         val errors = mutableListOf<String>()
+        var updatedAny = false
         val sources = FeedParser.defaultFeeds + _policy.value.customFeedUrls
             .filter { it.isNotBlank() }
             .mapIndexed { i, url -> Triple("custom-$i", url.trim(), "auto") }
@@ -135,23 +150,28 @@ class AppContainer private constructor(context: Context) {
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) error("HTTP ${resp.code}")
-                    val body = resp.body?.string().orEmpty()
+                    val body = readBounded(resp, MAX_FEED_BYTES)
                     FeedParser.parse(name, format, body)
                 }
             }.onSuccess { parsed ->
-                collected.addAll(parsed)
+                synchronized(feedBySource) {
+                    feedBySource[name] = parsed
+                }
+                updatedAny = true
             }.onFailure { err ->
                 errors.add("$name: ${err.message}")
             }
         }
 
-        if (collected.isNotEmpty()) {
-            val idx = FeedIndex.fromEntries(collected)
+        if (updatedAny) {
+            val snapshot = synchronized(feedBySource) { feedBySource.toMap() }
+            val merged = snapshot.values.flatten()
+            val idx = FeedIndex.fromEntries(merged)
             feedIndexRef.set(idx)
             val now = System.currentTimeMillis()
-            store.saveFeedEntries(collected, now)
+            store.saveFeedsBySource(snapshot, now)
             val status = if (errors.isEmpty()) "Synced ${idx.artistCount} artists / ${idx.channelCount} channels"
-            else "Synced with ${errors.size} warning(s)"
+            else "Synced with ${errors.size} warning(s) (kept previous cache for failed feeds)"
             _feedStats.value = FeedStats(idx.artistCount, idx.channelCount, now, status)
             engine.invalidateCache()
             return@withContext status
@@ -161,6 +181,16 @@ class AppContainer private constructor(context: Context) {
         val cur = _feedStats.value
         _feedStats.value = cur.copy(lastStatus = "Sync failed: $errMsg")
         "Sync failed: $errMsg"
+    }
+
+    private fun readBounded(resp: okhttp3.Response, maxBytes: Long): String {
+        val source = resp.body?.source() ?: return ""
+        source.request(maxBytes + 1)
+        val buffer = source.buffer
+        if (buffer.size > maxBytes) {
+            error("Response exceeds max size ($maxBytes bytes)")
+        }
+        return buffer.readUtf8()
     }
 
     suspend fun testServerConnection(url: String, token: String): String = withContext(Dispatchers.IO) {
@@ -180,6 +210,8 @@ class AppContainer private constructor(context: Context) {
     }
 
     companion object {
+        private const val MAX_FEED_BYTES = 25L * 1024L * 1024L
+
         @Volatile
         private var instance: AppContainer? = null
 

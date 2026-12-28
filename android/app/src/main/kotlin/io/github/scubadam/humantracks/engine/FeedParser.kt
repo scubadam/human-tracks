@@ -106,7 +106,7 @@ object FeedParser {
             val channelId = obj["channelId"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             val score = obj["score"]?.jsonPrimitive?.intOrNull ?: 10
             if (name.isEmpty() && channelId.isEmpty()) return@mapNotNull null
-            FeedEntry(feed = feedName, name = name, channelId = channelId, score = if (score == 0) 10 else score)
+            FeedEntry(feed = feedName, name = name, channelId = channelId, score = score)
         }
     }
 
@@ -121,11 +121,14 @@ object FeedParser {
             var channelId = ""
             var handle = ""
             when {
-                yt.startsWith("UC") -> channelId = yt
-                yt.startsWith("@") -> handle = yt
-                yt.contains("/channel/") -> channelId = yt.substringAfter("/channel/").substringBefore("/")
-                yt.contains("/@") -> handle = "@" + yt.substringAfter("/@").substringBefore("/")
-                yt.isNotEmpty() -> handle = "@$yt"
+                yt.startsWith("UC") && yt.length >= 16 && !yt.contains('/') && !yt.contains(' ') -> channelId = yt
+                yt.startsWith("@") -> handle = yt.substringBefore('?').substringBefore('#').substringBefore('/')
+                yt.contains("/channel/") -> {
+                    val candidate = yt.substringAfter("/channel/").substringBefore("/").substringBefore("?").substringBefore("#")
+                    if (candidate.startsWith("UC") && candidate.length >= 16) channelId = candidate
+                }
+                yt.contains("/@") -> handle = "@" + yt.substringAfter("/@").substringBefore("/").substringBefore("?").substringBefore("#")
+                yt.isNotEmpty() && !yt.contains("://") && !yt.contains('/') && !yt.contains(' ') -> handle = "@$yt"
             }
             if (name.isEmpty() && channelId.isEmpty() && handle.isEmpty()) return@mapNotNull null
             FeedEntry(feed = feedName, name = name, channelId = channelId, handle = handle, score = 10)
@@ -139,7 +142,8 @@ object FeedParser {
             val commentIdx = s.indexOf(" #")
             if (commentIdx >= 0) s = s.substring(0, commentIdx).trim()
             when {
-                s.startsWith("UC") && s.length >= 16 && !s.contains(' ') -> FeedEntry(feed = feedName, channelId = s, score = 10)
+                s.startsWith("UC") && s.length >= 16 && !s.contains(' ') && !s.contains('/') && !s.contains('\t') ->
+                    FeedEntry(feed = feedName, channelId = s, score = 10)
                 s.startsWith("@") -> FeedEntry(feed = feedName, handle = s, score = 10)
                 allowNames -> FeedEntry(feed = feedName, name = s, score = 10)
                 else -> null

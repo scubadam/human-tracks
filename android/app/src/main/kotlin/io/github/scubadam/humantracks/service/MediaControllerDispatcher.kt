@@ -34,19 +34,22 @@ class AndroidPlaybackTransport(private val controller: MediaController) : Playba
 
     override fun currentTrackFingerprint(): String {
         val md = controller.metadata ?: return ""
-        val artist = md.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST).orEmpty()
-        val title = md.getString(android.media.MediaMetadata.METADATA_KEY_TITLE).orEmpty()
+        val artist = md.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST).orEmpty().trim()
+        val title = md.getString(android.media.MediaMetadata.METADATA_KEY_TITLE).orEmpty().trim()
+        if (artist.isEmpty() && title.isEmpty()) return ""
         return "$artist|$title"
     }
 }
 
 object MediaControllerDispatcher {
     private val dislikeKeywords = listOf("dislike", "thumbs_down", "thumbs down", "thumb_down", "not_interested")
+    private val negateKeywords = listOf("undislike", "remove_dislike", "remove dislike", "un_dislike", "clear_dislike")
 
     fun findDislikeAction(actions: List<CustomMediaAction>): CustomMediaAction? {
         return actions.firstOrNull { ca ->
             val combined = "${ca.action} ${ca.name}".lowercase()
-            dislikeKeywords.any { combined.contains(it) }
+            negateKeywords.none { combined.contains(it) } &&
+                dislikeKeywords.any { combined.contains(it) }
         }
     }
 

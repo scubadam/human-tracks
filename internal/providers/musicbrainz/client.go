@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -12,7 +13,10 @@ import (
 	"time"
 )
 
-const defaultUserAgent = "HumanTracks/0.1.0 (+https://github.com/scubadam/human-tracks)"
+const (
+	defaultUserAgent = "HumanTracks/0.1.0 (+https://github.com/scubadam/human-tracks)"
+	maxResponseBytes = 4 << 20
+)
 
 type HumanEvidence struct {
 	Found         bool   `json:"found"`
@@ -96,7 +100,8 @@ type artistDetailResponse struct {
 }
 
 func (c *Client) LookupArtist(ctx context.Context, artist string) (HumanEvidence, error) {
-	escaped := strings.ReplaceAll(strings.TrimSpace(artist), `"`, `\"`)
+	escaped := strings.ReplaceAll(strings.TrimSpace(artist), `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 	if escaped == "" {
 		return HumanEvidence{}, nil
 	}
@@ -108,20 +113,17 @@ func (c *Client) LookupArtist(ctx context.Context, artist string) (HumanEvidence
 
 	target := strings.ToLower(strings.TrimSpace(artist))
 	var bestMBID, bestName string
-	var earliest int
+	earliest := 0
 	for _, a := range sr.Artists {
-		if a.Score < 95 {
+		if a.Score < 95 || strings.ToLower(strings.TrimSpace(a.Name)) != target {
 			continue
 		}
-		if strings.ToLower(strings.TrimSpace(a.Name)) != target {
-			continue
-		}
-		bestMBID = a.ID
-		bestName = a.Name
-		if y := parseYear(a.LifeSpan.Begin); y > 0 {
+		y := parseYear(a.LifeSpan.Begin)
+		if bestMBID == "" || (y > 0 && (earliest == 0 || y < earliest)) {
+			bestMBID = a.ID
+			bestName = a.Name
 			earliest = y
 		}
-		break
 	}
 	if bestMBID == "" {
 		return HumanEvidence{}, nil
@@ -146,15 +148,11 @@ func (c *Client) LookupArtist(ctx context.Context, artist string) (HumanEvidence
 		}
 	}
 
-	// Best-effort URL relations check for established human music platforms.
+	// Best-effort URL relations check for established human music platforms (strict hostname match).
 	var detail artistDetailResponse
 	if err := c.getJSON(ctx, "/ws/2/artist/"+url.QueryEscape(bestMBID)+"?inc=url-rels&fmt=json", &detail); err == nil {
 		for _, rel := range detail.Relations {
-			u := strings.ToLower(rel.URL.Resource)
-			if strings.Contains(u, "bandcamp.com") ||
-				strings.Contains(u, "discogs.com") ||
-				strings.Contains(u, "setlist.fm") ||
-				strings.Contains(u, "wikidata.org") {
+			if isTrustedHumanHost(rel.URL.Resource) {
 				ev.HasHumanLinks = true
 				break
 			}
@@ -162,6 +160,20 @@ func (c *Client) LookupArtist(ctx context.Context, artist string) (HumanEvidence
 	}
 
 	return ev, nil
+}
+
+func isTrustedHumanHost(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	for _, domain := range []string{"bandcamp.com", "discogs.com", "setlist.fm", "wikidata.org"} {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, out any) error {
@@ -182,7 +194,7 @@ func (c *Client) getJSON(ctx context.Context, path string, out any) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("musicbrainz HTTP %d", resp.StatusCode)
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(out)
 }
 
 func parseYear(date string) int {

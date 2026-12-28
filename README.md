@@ -10,6 +10,23 @@ Keep using the **official YouTube Music app** with your paid Premium account—n
 
 ---
 
+## Why `human-tracks`? (Motivation & Alternatives Considered)
+
+Autoplay and radio mixes are a great way to discover new bands—until algorithmic queues slip in mass-uploaded, fully AI-generated tracks. Skipping flagged tracks within the first couple of seconds (well before the 30-second streaming royalty threshold) keeps discovery human-first across **both** your car (**Android Auto**) and home (**Google Home / Nest Cast speakers** and **Home Assistant**), while letting you keep your paid **YouTube Premium** subscription on the **official YouTube Music app**.
+
+### Alternatives Considered
+
+| Approach | Examples | Pros | Why `human-tracks` Instead |
+| :--- | :--- | :--- | :--- |
+| **Unofficial third-party YouTube Music clients** | [SimpMusic](https://github.com/maxrave-dev/SimpMusic) | Open-source, Android Auto support, built-in `AiSList` radio skip toggle | Replaces the official app using reverse-engineered `InnerTube` stream extraction (prone to periodic `poToken`/cipher breakage and unofficial-client ToS risk on paid Google accounts); requires Android Auto `Unknown sources` / Shizuku spoofing; static blocklists only; does not cover voice-started **Google Home / Nest** playback. |
+| **Desktop browser extensions** | [YTM-AI-Artist-Song-Blocker](https://github.com/firemountainpeak-lang/YTM-AI-Artist-Song-Blocker), `spotify-ai-blocker` | Simple install for desktop web listening | Desktop browser only—cannot run on **Android Auto**, mobile apps, or **Google Home Cast** speakers. |
+| **Closed-source Android sidecars** | *SkipIfFake* | Proves `NotificationListenerService` works smoothly alongside official streaming apps | Proprietary, ad-supported, and sends listening metadata to a closed cloud backend while holding Android's broad notification-listener permission. |
+| **Community blocklist datasets** | [mankidev/aimusic-blocklist](https://github.com/mankidev/aimusic-blocklist), [Override92/AiSList](https://github.com/Override92/AiSList), [xoundbyte/soul-over-ai](https://github.com/xoundbyte/soul-over-ai) | Vital open, community-curated datasets of AI channels | Raw data feeds only—not end-user enforcement apps. **`human-tracks` consumes these feeds directly** and layers homonym protection and configurable heuristics on top. |
+
+`human-tracks` fills that gap as a **purely additive FOSS sidecar**: you keep the official YouTube Music app and Premium experience untouched (zero unofficial stream scraping, zero Play Services, auditable no-op `onNotificationPosted`), while gaining an optional self-hosted Go server so **Android Auto and Google Home speakers share one configurable allow/block/heuristic engine** with pre-2023 MusicBrainz human-homonym protection.
+
+---
+
 ## Architecture
 
 ```mermaid
@@ -71,7 +88,7 @@ flowchart LR
 
 1. Download `human-tracks-debug-apk` from **GitHub Actions** artifacts (or build locally with `cd android && ./gradlew assembleDebug`).
 2. Install the APK on your Android phone and open **human-tracks**.
-3. Tap **Grant Notification Access** and enable **human-tracks Media Session Guard**.
+3. Tap **Grant Notification Access** and enable **human-tracks Media Session Guard**. *(On Android 13+/14+, if the toggle is greyed out for a sideloaded APK, first open **Settings → Apps → human-tracks → ⋮ → Allow restricted settings**.)*
 4. Open **Lists & Feeds → Sync Feeds Now** to pull the latest community AI blocklists onto your device.
 5. Play YouTube Music normally in your car via **Android Auto**!
 6. *(Optional)* Under **Policy & Server**, enter your self-hosted Go server URL (e.g., `http://192.0.2.10:8080`) to share cache, policies, and speaker history. When driving away from home, the app seamlessly falls back to on-device evaluation.
@@ -85,6 +102,7 @@ Copy `.env.example` / `config.example.yaml` and run via binary, Docker, or Helm:
 go run ./cmd/human-tracks --config config.example.yaml
 
 # Or run the container (with --network host for LAN Cast mDNS discovery)
+mkdir -p data && chown 65532:65532 data
 docker run -d --name human-tracks \
   --network host \
   -v $(pwd)/data:/data \
@@ -167,9 +185,11 @@ docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev
 ## Privacy & Security
 
 - **No analytics, tracking, crash reporting, or remote backend operated by this project.**
+- Outside `blocklist_only` mode, the server and Android app send the currently playing artist name directly to `musicbrainz.org` (and, on the server, unauthenticated `music.youtube.com` `WEB_REMIX` public metadata endpoints) to protect human homonyms and detect release-farm channels. Switch to `blocklist_only` mode for 100% offline per-track checks.
 - Brand assets (SVG + PNG) are generated deterministically via [`scripts/generate-brand-assets.py`](scripts/generate-brand-assets.py): `docs/images/logo.{svg,png}`, `docs/images/icon.svg`, `docs/images/social_preview.{svg,png}` (`1280x640` GitHub social preview), and `web/static/icons/*`.
 - Track verdicts and history stay strictly inside your local `data/state.json` (server) or app-private storage (Android), with one-click clearing and a `keep_history: false` option.
-- Android `usesCleartextTraffic="true"` is enabled solely so users can connect to a local LAN server over plain HTTP; use a TLS reverse proxy if exposing the server outside your home network.
+- The Go server defaults to listening on `127.0.0.1:8080` and enforces Go's `CrossOriginProtection` plus `Content-Type: application/json` checks; when running on a LAN/container (`HUMAN_TRACKS_LISTEN=:8080`), set `HUMAN_TRACKS_API_TOKEN`.
+- Android's `network_security_config.xml` forces HTTPS for `musicbrainz.org`, `github.com`, `githubusercontent.com`, and `youtube.com`, while allowing plaintext HTTP only so users can connect to a local LAN server; use a TLS reverse proxy if exposing the server outside your home network.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ## License

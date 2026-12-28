@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/scubadam/human-tracks/internal/config"
@@ -56,6 +57,12 @@ type WebhookLookup interface {
 	Check(ctx context.Context, req webhook.Request) (webhook.Response, error)
 }
 
+type homonymCacheEntry struct {
+	isProtected bool
+	reason      string
+	cachedAt    time.Time
+}
+
 type Engine struct {
 	store   *store.Store
 	feeds   *feeds.Index
@@ -63,16 +70,22 @@ type Engine struct {
 	yt      YTMusicLookup
 	webhook WebhookLookup
 	guard   *SkipGuard
+
+	mu           sync.Mutex
+	regexCache   map[string]*regexp.Regexp
+	homonymCache map[string]homonymCacheEntry
 }
 
 func New(st *store.Store, idx *feeds.Index, mb MusicBrainzLookup, yt YTMusicLookup, wh WebhookLookup) *Engine {
 	return &Engine{
-		store:   st,
-		feeds:   idx,
-		mb:      mb,
-		yt:      yt,
-		webhook: wh,
-		guard:   NewSkipGuard(),
+		store:        st,
+		feeds:        idx,
+		mb:           mb,
+		yt:           yt,
+		webhook:      wh,
+		guard:        NewSkipGuard(),
+		regexCache:   make(map[string]*regexp.Regexp),
+		homonymCache: make(map[string]homonymCacheEntry),
 	}
 }
 
@@ -98,19 +111,19 @@ func (e *Engine) Check(ctx context.Context, in TrackInput) VerdictResult {
 	primaryKey := normalize.ArtistKey(primary)
 
 	// 1. User Allowlist (highest precedence).
-	if matched, reason := matchUserLists(artistsToCheck, chanKey, lists.AllowArtists, lists.AllowChannelIDs, lists.AllowPatterns); matched {
+	if matched, reason := e.matchUserLists(artistsToCheck, chanKey, lists.AllowArtists, lists.AllowChannelIDs, lists.AllowPatterns); matched {
 		return e.finish(in, primary, inferredTitle, pol, VerdictAllow, "user_allowlist", []string{reason}, false, false)
 	}
 
 	// 2. User Blocklist.
-	if matched, reason := matchUserLists(artistsToCheck, chanKey, lists.BlockArtists, lists.BlockChannelIDs, lists.BlockPatterns); matched {
+	if matched, reason := e.matchUserLists(artistsToCheck, chanKey, lists.BlockArtists, lists.BlockChannelIDs, lists.BlockPatterns); matched {
 		return e.finish(in, primary, inferredTitle, pol, VerdictSkip, "user_blocklist", []string{reason}, false, false)
 	}
 
 	// 3. Explicit AI disclosure text in track/album/extra metadata.
 	if pol.SkipOnAIDisclosure {
 		haystack := strings.TrimSpace(in.Title + " " + in.Album + " " + in.ExtraText + " " + in.Subtitle)
-		if pat, ok := matchRegex(haystack, pol.DisclosurePatterns); ok {
+		if pat, ok := e.matchRegex(haystack, pol.DisclosurePatterns); ok {
 			return e.finish(in, primary, inferredTitle, pol, VerdictSkip, "ai_disclosure_tag", []string{fmt.Sprintf("matched disclosure pattern %q", pat)}, false, false)
 		}
 	}
@@ -126,28 +139,46 @@ func (e *Engine) Check(ctx context.Context, in TrackInput) VerdictResult {
 		for _, candidate := range artistsToCheck {
 			if entry, ok := e.feeds.LookupArtist(candidate, pol.MinFeedScore); ok {
 				if pol.ProtectKnownHumanHomonyms && pol.Mode != config.ModeBlocklist && e.mb != nil {
+					hKey := fmt.Sprintf("%d|%s", pol.HumanCutoffYear, normalize.ArtistKey(candidate))
+					if hc, ok := e.getHomonymCache(hKey); ok {
+						if hc.isProtected {
+							return e.finish(in, primary, inferredTitle, pol, VerdictAllow, "protected_human_homonym", []string{hc.reason}, true, false)
+						}
+						return e.finish(in, primary, inferredTitle, pol, VerdictSkip, "community_blocklist_artist",
+							[]string{fmt.Sprintf("artist %q listed in %s (score %d)", candidate, entry.Feed, entry.Score)}, true, false)
+					}
+
 					mbEv, mbErr := e.mb.LookupArtist(ctx, candidate)
-					if mbErr == nil && mbEv.Found && mbEv.EarliestYear > 0 && mbEv.EarliestYear < pol.HumanCutoffYear {
-						ytBlocked := false
-						if e.yt != nil {
-							if ytMeta, ytErr := e.yt.LookupArtist(ctx, candidate); ytErr == nil {
-								if ytMeta.ChannelID != "" {
-									if _, hit := e.feeds.LookupChannel(ytMeta.ChannelID, pol.MinFeedScore); hit {
-										ytBlocked = true
+					if mbErr == nil {
+						if mbEv.Found && mbEv.EarliestYear > 0 && mbEv.EarliestYear < pol.HumanCutoffYear {
+							ytBlocked := false
+							ytErrOccurred := false
+							if e.yt != nil {
+								if ytMeta, ytErr := e.yt.LookupArtist(ctx, candidate); ytErr == nil {
+									if ytMeta.ChannelID != "" {
+										if _, hit := e.feeds.LookupChannel(ytMeta.ChannelID, pol.MinFeedScore); hit {
+											ytBlocked = true
+										}
 									}
-								}
-								if !ytBlocked && ytMeta.Handle != "" {
-									if _, hit := e.feeds.LookupChannel(ytMeta.Handle, pol.MinFeedScore); hit {
-										ytBlocked = true
+									if !ytBlocked && ytMeta.Handle != "" {
+										if _, hit := e.feeds.LookupChannel(ytMeta.Handle, pol.MinFeedScore); hit {
+											ytBlocked = true
+										}
 									}
+								} else {
+									ytErrOccurred = true
 								}
 							}
-						}
-						if !ytBlocked {
-							return e.finish(in, primary, inferredTitle, pol, VerdictAllow, "protected_human_homonym",
-								[]string{
-									fmt.Sprintf("name %q appears in %s, but MusicBrainz shows established artist since %d (< %d)", candidate, entry.Feed, mbEv.EarliestYear, pol.HumanCutoffYear),
-								}, false, true)
+							if !ytBlocked {
+								reason := fmt.Sprintf("name %q appears in %s, but MusicBrainz shows established artist since %d (< %d)", candidate, entry.Feed, mbEv.EarliestYear, pol.HumanCutoffYear)
+								if !ytErrOccurred {
+									e.putHomonymCache(hKey, true, reason)
+								}
+								return e.finish(in, primary, inferredTitle, pol, VerdictAllow, "protected_human_homonym", []string{reason}, false, false)
+							}
+							e.putHomonymCache(hKey, false, "")
+						} else {
+							e.putHomonymCache(hKey, false, "")
 						}
 					}
 				}
@@ -183,6 +214,7 @@ func (e *Engine) Check(ctx context.Context, in TrackInput) VerdictResult {
 	// 6. Live external providers (skipped in blocklist_only mode).
 	if pol.Mode != config.ModeBlocklist {
 		var reasons []string
+		providerErrored := false
 		var ytMeta ytmusic.ChannelMetadata
 		if e.yt != nil && primary != "" {
 			if meta, err := e.yt.LookupArtist(ctx, primary); err == nil {
@@ -203,6 +235,8 @@ func (e *Engine) Check(ctx context.Context, in TrackInput) VerdictResult {
 					return e.finish(in, primary, inferredTitle, pol, VerdictSkip, "channel_ai_disclosure",
 						[]string{"artist channel description discloses generative AI usage"}, false, true)
 				}
+			} else {
+				providerErrored = true
 			}
 		}
 
@@ -221,12 +255,13 @@ func (e *Engine) Check(ctx context.Context, in TrackInput) VerdictResult {
 					return e.finish(in, primary, inferredTitle, pol, VerdictAllow, "verified_human_footprint", []string{msg}, false, true)
 				}
 			} else if err != nil {
+				providerErrored = true
 				reasons = append(reasons, fmt.Sprintf("MusicBrainz lookup unavailable: %v", err))
 			}
 		}
 
 		// High-confidence synthetic release-farm heuristic.
-		if !mbFound && ytMeta.EarliestReleaseYear >= 2024 && ytMeta.ReleaseCount >= pol.MaxReleaseVelocityPerYear {
+		if !mbFound && ytMeta.EarliestReleaseYear >= pol.HumanCutoffYear && ytMeta.ReleaseCount >= pol.MaxReleaseVelocityPerYear {
 			return e.finish(in, primary, inferredTitle, pol, VerdictSkip, "heuristic_release_farm",
 				[]string{fmt.Sprintf("%d releases since %d with no MusicBrainz footprint (threshold %d)", ytMeta.ReleaseCount, ytMeta.EarliestReleaseYear, pol.MaxReleaseVelocityPerYear)}, false, true)
 		}
@@ -250,15 +285,17 @@ func (e *Engine) Check(ctx context.Context, in TrackInput) VerdictResult {
 				case "allow":
 					return e.finish(in, primary, inferredTitle, pol, VerdictAllow, "webhook_verdict", []string{reason}, false, true)
 				}
+			} else {
+				providerErrored = true
 			}
 		}
 
 		if pol.Mode == config.ModeStrict {
 			reasons = append(reasons, "strict mode requires verified human footprint or user allowlist")
-			return e.finish(in, primary, inferredTitle, pol, VerdictSkip, "strict_unverified_artist", reasons, false, true)
+			return e.finish(in, primary, inferredTitle, pol, VerdictSkip, "strict_unverified_artist", reasons, false, !providerErrored)
 		}
 		reasons = append(reasons, "no positive AI signals detected (conservative default)")
-		return e.finish(in, primary, inferredTitle, pol, VerdictAllow, "conservative_allow_unlisted", reasons, false, true)
+		return e.finish(in, primary, inferredTitle, pol, VerdictAllow, "conservative_allow_unlisted", reasons, false, !providerErrored)
 	}
 
 	return e.finish(in, primary, inferredTitle, pol, VerdictAllow, "conservative_allow_unlisted",
@@ -292,6 +329,8 @@ func (e *Engine) finish(in TrackInput, primary, title string, pol config.PolicyC
 				Action:      action,
 				MatchedRule: rule,
 				Reasons:     reasons,
+				ArtistKey:   normalize.ArtistKey(primary),
+				ChannelKey:  normalize.ChannelKey(in.ChannelID),
 			})
 		}
 	}
@@ -331,7 +370,33 @@ func (e *Engine) recordHistory(in TrackInput, res VerdictResult, skipped bool) {
 	})
 }
 
-func matchUserLists(artists []string, chanKey string, listArtists, listChannels, listPatterns []string) (bool, string) {
+func (e *Engine) getHomonymCache(key string) (homonymCacheEntry, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	hc, ok := e.homonymCache[key]
+	if !ok || time.Since(hc.cachedAt) > 24*time.Hour {
+		if ok {
+			delete(e.homonymCache, key)
+		}
+		return homonymCacheEntry{}, false
+	}
+	return hc, true
+}
+
+func (e *Engine) putHomonymCache(key string, isProtected bool, reason string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.homonymCache) > 2048 {
+		e.homonymCache = make(map[string]homonymCacheEntry)
+	}
+	e.homonymCache[key] = homonymCacheEntry{
+		isProtected: isProtected,
+		reason:      reason,
+		cachedAt:    time.Now(),
+	}
+}
+
+func (e *Engine) matchUserLists(artists []string, chanKey string, listArtists, listChannels, listPatterns []string) (bool, string) {
 	if chanKey != "" {
 		for _, ch := range listChannels {
 			if normalize.ChannelKey(ch) == chanKey {
@@ -346,14 +411,14 @@ func matchUserLists(artists []string, chanKey string, listArtists, listChannels,
 				return true, fmt.Sprintf("matched artist %q", item)
 			}
 		}
-		if pat, ok := matchRegex(a, listPatterns); ok {
+		if pat, ok := e.matchRegex(a, listPatterns); ok {
 			return true, fmt.Sprintf("matched pattern %q", pat)
 		}
 	}
 	return false, ""
 }
 
-func matchRegex(text string, patterns []string) (string, bool) {
+func (e *Engine) matchRegex(text string, patterns []string) (string, bool) {
 	if strings.TrimSpace(text) == "" {
 		return "", false
 	}
@@ -361,8 +426,8 @@ func matchRegex(text string, patterns []string) (string, bool) {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
-		re, err := regexp.Compile(p)
-		if err != nil {
+		re := e.compiledRegex(p)
+		if re == nil {
 			continue
 		}
 		if re.MatchString(text) {
@@ -370,4 +435,21 @@ func matchRegex(text string, patterns []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func (e *Engine) compiledRegex(pattern string) *regexp.Regexp {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if re, ok := e.regexCache[pattern]; ok {
+		return re
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil
+	}
+	if len(e.regexCache) > 512 {
+		e.regexCache = make(map[string]*regexp.Regexp)
+	}
+	e.regexCache[pattern] = re
+	return re
 }

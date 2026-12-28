@@ -73,7 +73,10 @@ class RemoteServerClient(
             runCatching {
                 client.newCall(builder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) return@withContext null
-                    val raw = resp.body?.string().orEmpty()
+                    val source = resp.body?.source() ?: return@withContext null
+                    source.request(MAX_BODY_BYTES + 1)
+                    if (source.buffer.size > MAX_BODY_BYTES) return@withContext null
+                    val raw = source.buffer.readUtf8()
                     val decoded = json.decodeFromString(RemoteCheckResponse.serializer(), raw)
                     if (decoded.verdict != "ALLOW" && decoded.verdict != "SKIP") return@withContext null
                     VerdictResult(
@@ -89,4 +92,8 @@ class RemoteServerClient(
                 }
             }.getOrNull()
         }
+
+    companion object {
+        private const val MAX_BODY_BYTES = 512L * 1024L
+    }
 }

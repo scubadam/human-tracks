@@ -189,9 +189,11 @@ func TestClientMockCastV2SpeakerSkipsAITrack(t *testing.T) {
 
 	var seenTracks []string
 	client := NewClient(DiscoveredDevice{ID: "mock-1", FriendlyName: "Mock Speaker", Host: host, Port: port}, []string{"YouTube Music"}, 5*time.Second,
-		func(_ context.Context, _ DiscoveredDevice, _ string, tr engine.TrackInput) bool {
+		func(_ context.Context, _ DiscoveredDevice, _ string, tr engine.TrackInput, skipFn func() error) {
 			seenTracks = append(seenTracks, tr.Artist+"|"+tr.Title)
-			return strings.Contains(tr.Title, "AI Slop Farm")
+			if strings.Contains(tr.Title, "AI Slop Farm") {
+				_ = skipFn()
+			}
 		}, nil)
 
 	done := make(chan struct{})
@@ -223,6 +225,29 @@ func TestClientMockCastV2SpeakerSkipsAITrack(t *testing.T) {
 	}
 	if len(seenTracks) != 2 {
 		t.Fatalf("expected 2 tracks evaluated (human + AI), got %v", seenTracks)
+	}
+}
+
+func TestMDNSQUBitAndIPv6AddrAndDeviceFilter(t *testing.T) {
+	pkt := BuildPTRQuery(castServiceName)
+	if len(pkt) < 4 {
+		t.Fatal("PTR query too short")
+	}
+	qclass := binary.BigEndian.Uint16(pkt[len(pkt)-2:])
+	if qclass != 0x8001 {
+		t.Fatalf("expected RFC 6762 QU bit qclass 0x8001, got 0x%04x", qclass)
+	}
+
+	dev := DiscoveredDevice{Host: "fe80::1", Port: 8009, FriendlyName: "Living Room"}
+	if got := dev.Addr(); got != "[fe80::1]:8009" {
+		t.Fatalf("Addr() = %q, want [fe80::1]:8009", got)
+	}
+
+	w := &Watcher{}
+	w.cfg.IncludeDevices = []string{"", "  "}
+	w.cfg.ExcludeDevices = []string{""}
+	if !w.deviceAllowed(dev) {
+		t.Fatal("blank include/exclude entries must be ignored")
 	}
 }
 

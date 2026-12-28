@@ -63,25 +63,6 @@ def _path_d(pts: list[tuple[float, float]]) -> str:
     return f"{head} {tail}"
 
 
-def _crossing_arcs(
-    pts: list[tuple[float, float, float, float]],
-    window_sin: float = 0.55,
-) -> list[list[tuple[float, float]]]:
-    """Extract short smooth arcs strictly around crossings where the strand passes in front (z > 0)."""
-    segs: list[list[tuple[float, float]]] = []
-    cur: list[tuple[float, float]] = []
-    for x, y, z, theta in pts:
-        if z > 0.35 and abs(math.sin(theta)) <= window_sin:
-            cur.append((x, y))
-        else:
-            if len(cur) >= 3:
-                segs.append(cur)
-            cur = []
-    if len(cur) >= 3:
-        segs.append(cur)
-    return segs
-
-
 def _helix_svg_group(
     cx: float = 224.0,
     cy: float = 258.0,

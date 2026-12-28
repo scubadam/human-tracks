@@ -84,4 +84,36 @@ func TestAPIAuthCheckAndAllowOverride(t *testing.T) {
 	if vr.Verdict != engine.VerdictAllow || vr.MatchedRule != "user_allowlist" {
 		t.Fatalf("expected user_allowlist ALLOW after override, got %+v", vr)
 	}
+
+	// Reject non-JSON Content-Type (CSRF hardening).
+	badCTReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/check", bytes.NewBufferString(`{"artist":"x"}`))
+	badCTReq.Header.Set("Authorization", "Bearer secret-test-token")
+	badCTReq.Header.Set("Content-Type", "text/plain")
+	badCTResp, err := http.DefaultClient.Do(badCTReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badCTResp.Body.Close()
+	if badCTResp.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain Content-Type, got %d", badCTResp.StatusCode)
+	}
+
+	// Reject cross-origin state-changing request via CrossOriginProtection.
+	csrfReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/check", bytes.NewBufferString(`{"artist":"x"}`))
+	csrfReq.Header.Set("Authorization", "Bearer secret-test-token")
+	csrfReq.Header.Set("Content-Type", "application/json")
+	csrfReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	csrfResp, err := http.DefaultClient.Do(csrfReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = csrfResp.Body.Close()
+	if csrfResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site POST, got %d", csrfResp.StatusCode)
+	}
+
+	// Verify hardened CSP directive present.
+	if csp := csrfResp.Header.Get("Content-Security-Policy"); csp == "" || !bytes.Contains([]byte(csp), []byte("base-uri 'none'")) {
+		t.Fatalf("expected hardened CSP with base-uri 'none', got %q", csp)
+	}
 }

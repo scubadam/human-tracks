@@ -3,8 +3,10 @@ package store
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -14,11 +16,18 @@ import (
 	"github.com/scubadam/human-tracks/internal/normalize"
 )
 
+const (
+	maxListEntries    = 1000
+	maxListValueBytes = 512
+)
+
 type CachedVerdict struct {
 	Verdict     string    `json:"verdict"`
 	Action      string    `json:"action"`
 	MatchedRule string    `json:"matched_rule"`
 	Reasons     []string  `json:"reasons"`
+	ArtistKey   string    `json:"artist_key,omitempty"`
+	ChannelKey  string    `json:"channel_key,omitempty"`
 	CachedAt    time.Time `json:"cached_at"`
 }
 
@@ -133,6 +142,15 @@ func (s *Store) ModifyList(target string, add bool, kind string, value string) e
 	if value == "" {
 		return fmt.Errorf("value must not be empty")
 	}
+	if len(value) > maxListValueBytes {
+		return fmt.Errorf("value exceeds max length (%d bytes)", maxListValueBytes)
+	}
+	if kind == "pattern" && add {
+		if _, err := regexp.Compile(value); err != nil {
+			return fmt.Errorf("invalid regex pattern: %w", err)
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -160,6 +178,9 @@ func (s *Store) ModifyList(target string, add bool, kind string, value string) e
 	} else if kind == "channel_id" {
 		norm = normalize.ChannelKey(value)
 	}
+	if norm == "" {
+		return fmt.Errorf("value normalizes to empty key")
+	}
 
 	if add {
 		exists := false
@@ -170,6 +191,9 @@ func (s *Store) ModifyList(target string, add bool, kind string, value string) e
 			}
 		}
 		if !exists {
+			if len(*slicePtr) >= maxListEntries {
+				return fmt.Errorf("list exceeds max entries (%d)", maxListEntries)
+			}
 			*slicePtr = append(*slicePtr, value)
 		}
 	} else {
@@ -182,12 +206,14 @@ func (s *Store) ModifyList(target string, add bool, kind string, value string) e
 		*slicePtr = filtered
 	}
 
-	// Instant invalidation: delete matching key(s) or full cache for patterns.
+	// Instant exact invalidation (full cache reset for regex patterns).
 	if kind == "pattern" {
 		s.state.Cache = make(map[string]CachedVerdict)
 	} else {
-		for k := range s.state.Cache {
-			if k == norm || strings.Contains(k, norm) {
+		for k, cv := range s.state.Cache {
+			if k == norm ||
+				(kind == "artist" && cv.ArtistKey == norm) ||
+				(kind == "channel_id" && cv.ChannelKey == norm) {
 				delete(s.state.Cache, k)
 			}
 		}
@@ -226,14 +252,27 @@ func (s *Store) PutCached(key string, cv CachedVerdict) {
 	}
 	cv.CachedAt = time.Now().UTC()
 	s.mu.Lock()
+	s.pruneExpiredCacheLocked()
 	s.state.Cache[key] = cv
-	_ = s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		slog.Warn("failed to persist verdict cache", "err", err)
+	}
 	s.mu.Unlock()
 }
 
+func (s *Store) pruneExpiredCacheLocked() {
+	now := time.Now()
+	for k, cv := range s.state.Cache {
+		if now.Sub(cv.CachedAt) > s.cacheTTL {
+			delete(s.state.Cache, k)
+		}
+	}
+}
+
 func (s *Store) CacheSize() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneExpiredCacheLocked()
 	return len(s.state.Cache)
 }
 
@@ -249,11 +288,16 @@ func (s *Store) AppendHistory(entry HistoryEntry) {
 	if len(s.state.History) > s.maxHistoryEntries {
 		s.state.History = s.state.History[:s.maxHistoryEntries]
 	}
-	_ = s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		slog.Warn("failed to persist history", "err", err)
+	}
 	s.mu.Unlock()
 }
 
 func (s *Store) History(limit int) []HistoryEntry {
+	if !s.keepHistory {
+		return []HistoryEntry{}
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	n := len(s.state.History)
@@ -276,16 +320,41 @@ func (s *Store) ClearHistory() error {
 func (s *Store) FeedSnapshot() *feeds.Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.state.FeedSnapshot
+	if s.state.FeedSnapshot == nil {
+		return nil
+	}
+	cloned := cloneFeedSnapshot(*s.state.FeedSnapshot)
+	return &cloned
 }
 
 func (s *Store) SaveFeedSnapshot(snap feeds.Snapshot) error {
 	s.mu.Lock()
-	copied := snap
-	s.state.FeedSnapshot = &copied
+	cloned := cloneFeedSnapshot(snap)
+	s.state.FeedSnapshot = &cloned
 	err := s.saveLocked()
 	s.mu.Unlock()
 	return err
+}
+
+func cloneFeedSnapshot(snap feeds.Snapshot) feeds.Snapshot {
+	byA := make(map[string]feeds.Entry, len(snap.ByArtist))
+	for k, v := range snap.ByArtist {
+		v.Signals = append([]string(nil), v.Signals...)
+		byA[k] = v
+	}
+	byC := make(map[string]feeds.Entry, len(snap.ByChannel))
+	for k, v := range snap.ByChannel {
+		v.Signals = append([]string(nil), v.Signals...)
+		byC[k] = v
+	}
+	statuses := make([]feeds.FeedStatus, len(snap.Statuses))
+	copy(statuses, snap.Statuses)
+	return feeds.Snapshot{
+		ByArtist:  byA,
+		ByChannel: byC,
+		Statuses:  statuses,
+		UpdatedAt: snap.UpdatedAt,
+	}
 }
 
 func (s *Store) saveLocked() error {

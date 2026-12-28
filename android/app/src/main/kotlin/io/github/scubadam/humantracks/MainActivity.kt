@@ -7,6 +7,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,6 +29,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -38,8 +41,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import io.github.scubadam.humantracks.engine.DetectionMode
 import io.github.scubadam.humantracks.engine.PolicyConfig
 import io.github.scubadam.humantracks.engine.SkipAction
@@ -113,7 +120,19 @@ private fun DashboardScreen(
     history: List<io.github.scubadam.humantracks.engine.HistoryEntry>
 ) {
     val context = LocalContext.current
-    val enabled = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var enabled by remember {
+        mutableStateOf(NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName))
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                enabled = NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -136,7 +155,9 @@ private fun DashboardScreen(
                     )
                     if (!enabled) {
                         Button(onClick = {
-                            context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            runCatching {
+                                context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            }
                         }) {
                             Text("Grant Notification Access")
                         }
@@ -199,7 +220,7 @@ private fun ListsAndFeedsScreen(
 ) {
     val scope = rememberCoroutineScope()
     var artistInput by remember { mutableStateOf("") }
-    var syncMsg by remember { mutableStateOf(feedStats.lastStatus) }
+    var syncMsg by remember(feedStats.lastStatus) { mutableStateOf(feedStats.lastStatus) }
 
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -263,6 +284,7 @@ private fun ListsAndFeedsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PolicyAndServerScreen(container: AppContainer, policy: PolicyConfig) {
     val scope = rememberCoroutineScope()
@@ -281,7 +303,7 @@ private fun PolicyAndServerScreen(container: AppContainer, policy: PolicyConfig)
     LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Text("Detection Mode", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 DetectionMode.entries.forEach { m ->
                     val selected = policy.mode == m
                     if (selected) {
@@ -296,7 +318,7 @@ private fun PolicyAndServerScreen(container: AppContainer, policy: PolicyConfig)
         }
         item {
             Text("Skip Action", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 SkipAction.entries.forEach { a ->
                     val selected = policy.skipAction == a
                     if (selected) {
@@ -367,8 +389,16 @@ private fun PolicyAndServerScreen(container: AppContainer, policy: PolicyConfig)
                 value = serverToken,
                 onValueChange = { serverToken = it },
                 label = { Text("Optional Bearer Token") },
+                visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
             )
+            if (serverUrl.trim().startsWith("http://", ignoreCase = true) && serverToken.isNotBlank()) {
+                Text(
+                    "Warning: sending a bearer token over http:// exposes it on the local network; prefer https:// outside trusted LANs.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(onClick = {
