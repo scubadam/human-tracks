@@ -4,6 +4,7 @@ description: Open-source AI music filter and auto-skipper for Android Auto, YouT
 type: application
 version: 0.1.0
 appVersion: "0.1.0"
+icon: https://raw.githubusercontent.com/scubadam/human-tracks/main/web/static/icons/icon-512.png
 home: https://github.com/scubadam/human-tracks
 sources:
   - https://github.com/scubadam/human-tracks
