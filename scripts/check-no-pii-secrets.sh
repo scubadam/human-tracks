@@ -55,12 +55,12 @@ if (( ${#FILES[@]} > 0 )); then
   check_pattern "Internal domain" "$PAT_DOMAIN_1"
 fi
 
-# Verify git commit authors/emails if any commits exist.
+# Verify git commit authors/emails if any commits exist (GitHub noreply / Dependabot bot only).
 if git rev-parse --verify HEAD >/dev/null 2>&1; then
-  ALLOWED_EMAIL="scubadam@users.noreply.github.com"
+  ALLOWED_EMAIL_RE='^(([0-9]+\+)?[]A-Za-z0-9_.[-]+@users\.noreply\.github\.com|noreply@github\.com)$'
   while IFS= read -r email; do
-    if [[ -n "$email" && "$email" != "$ALLOWED_EMAIL" ]]; then
-      echo "FAIL [Commit email policy]: unexpected commit email '$email' (expected '$ALLOWED_EMAIL')"
+    if [[ -n "$email" && ! "$email" =~ $ALLOWED_EMAIL_RE ]]; then
+      echo "FAIL [Commit email policy]: unexpected commit email '$email' (must be GitHub noreply)"
       FAILED=1
     fi
   done < <(git log --format='%ae%n%ce' | sort -u)
