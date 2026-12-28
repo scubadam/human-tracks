@@ -18,8 +18,12 @@ run_hygiene() {
     # shellcheck disable=SC1091
     source .devcontainer/.env
     if ! grep -q "${GO_DEV_IMAGE}" Dockerfile; then
-      echo "FAIL: Dockerfile does not match GO_DEV_IMAGE=${GO_DEV_IMAGE} in .devcontainer/.env"
-      exit 1
+      if [[ "${GITHUB_ACTOR:-}" == "dependabot[bot]" ]]; then
+        echo "WARN: Dockerfile bumped ahead of GO_DEV_IMAGE=${GO_DEV_IMAGE} in .devcontainer/.env; remember to sync .devcontainer/.env when merging."
+      else
+        echo "FAIL: Dockerfile does not match GO_DEV_IMAGE=${GO_DEV_IMAGE} in .devcontainer/.env"
+        exit 1
+      fi
     fi
     if ! grep -q "compileSdk = ${ANDROID_COMPILE_SDK}" android/app/build.gradle.kts; then
       echo "FAIL: android/app/build.gradle.kts compileSdk does not match ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK}"
