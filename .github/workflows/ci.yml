@@ -21,6 +21,10 @@ jobs:
           fetch-depth: 0
 
       - name: Run Hygiene & Version Parity Checks
+        env:
+          PII_USERS: ${{ secrets.PII_USERS }}
+          PII_HOSTS: ${{ secrets.PII_HOSTS }}
+          PII_IPS: ${{ secrets.PII_IPS }}
         run: ./scripts/ci-run.sh hygiene
 
       - name: Run Gitleaks
@@ -39,7 +43,11 @@ jobs:
         run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml up -d --build mock-ecosystem backend
 
       - name: Run Hygiene Check Inside DevContainer
-        run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml exec -T backend ./scripts/ci-run.sh hygiene
+        env:
+          PII_USERS: ${{ secrets.PII_USERS }}
+          PII_HOSTS: ${{ secrets.PII_HOSTS }}
+          PII_IPS: ${{ secrets.PII_IPS }}
+        run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml exec -T -e GITHUB_ACTIONS -e PII_USERS -e PII_HOSTS -e PII_IPS backend ./scripts/ci-run.sh hygiene
 
       - name: Run govulncheck Inside DevContainer
         run: docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev.yml exec -T backend go run golang.org/x/vuln/cmd/govulncheck@latest ./...

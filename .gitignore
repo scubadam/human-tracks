@@ -15,6 +15,7 @@ coverage.txt
 /.env
 !.devcontainer/.env
 .env.local
+.pii-patterns.local
 config.local.yaml
 config.yaml
 
