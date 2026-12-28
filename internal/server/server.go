@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"log/slog"
 	"mime"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/scubadam/human-tracks/internal/auth"
 	"github.com/scubadam/human-tracks/internal/cast"
 	"github.com/scubadam/human-tracks/internal/config"
 	"github.com/scubadam/human-tracks/internal/engine"
@@ -20,6 +22,10 @@ import (
 	"github.com/scubadam/human-tracks/internal/store"
 )
 
+type ctxKey string
+
+const actorCtxKey ctxKey = "auth_actor"
+
 type Server struct {
 	apiToken string
 	store    *store.Store
@@ -27,7 +33,12 @@ type Server struct {
 	engine   *engine.Engine
 	cast     *cast.Watcher
 	ha       *homeassistant.Watcher
+	oidc     *auth.OIDCManager
 	staticFS fs.FS
+}
+
+func (s *Server) SetOIDC(mgr *auth.OIDCManager) {
+	s.oidc = mgr
 }
 
 func New(apiToken string, st *store.Store, idx *feeds.Index, eng *engine.Engine, cw *cast.Watcher, hw *homeassistant.Watcher, staticFS fs.FS) *Server {
@@ -46,6 +57,12 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
 
+	cop := http.NewCrossOriginProtection()
+	mux.HandleFunc("GET /auth/info", s.handleAuthInfo)
+	mux.HandleFunc("GET /auth/oidc/login", s.handleOIDCLogin)
+	mux.HandleFunc("GET /auth/oidc/callback", s.handleOIDCCallback)
+	mux.Handle("POST /auth/logout", cop.Handler(http.HandlerFunc(s.handleLogout)))
+
 	api := http.NewServeMux()
 	api.HandleFunc("POST /api/v1/check", s.handleCheck)
 	api.HandleFunc("GET /api/v1/status", s.handleStatus)
@@ -59,8 +76,10 @@ func (s *Server) Handler() http.Handler {
 	api.HandleFunc("POST /api/v1/feeds/sync", s.handleFeedSync)
 	api.HandleFunc("GET /api/v1/history", s.handleGetHistory)
 	api.HandleFunc("DELETE /api/v1/history", s.handleDeleteHistory)
+	api.HandleFunc("GET /api/v1/keys", s.handleListKeys)
+	api.HandleFunc("POST /api/v1/keys", s.handleCreateKey)
+	api.HandleFunc("DELETE /api/v1/keys/{id}", s.handleDeleteKey)
 
-	cop := http.NewCrossOriginProtection()
 	mux.Handle("/api/", cop.Handler(s.authMiddleware(api)))
 	if s.staticFS != nil {
 		mux.Handle("/", http.FileServer(http.FS(s.staticFS)))
@@ -92,19 +111,157 @@ func requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (s *Server) authMiddleware(next http.Handler) http.Handler {
-	if s.apiToken == "" {
-		return next
+func (s *Server) oidcEnabled() bool {
+	return s.oidc != nil && s.oidc.Enabled()
+}
+
+func (s *Server) authRequired() bool {
+	return s.apiToken != "" || s.oidcEnabled() || s.store.HasAPIKeys()
+}
+
+func (s *Server) authenticateRequest(r *http.Request) (ok bool, method string, actor string, sess *store.Session) {
+	if authHdr := r.Header.Get("Authorization"); strings.HasPrefix(authHdr, "Bearer ") {
+		raw := strings.TrimPrefix(authHdr, "Bearer ")
+		if s.apiToken != "" {
+			expected := s.apiToken
+			if len(raw) == len(expected) && subtle.ConstantTimeCompare([]byte(raw), []byte(expected)) == 1 {
+				return true, "api_token", "static-token", nil
+			}
+		}
+		if key, valid := s.store.ValidateAPIKey(raw); valid {
+			return true, "api_key", key.Name, nil
+		}
 	}
-	expected := "Bearer " + s.apiToken
+	if s.oidc != nil {
+		if sv, valid := s.oidc.SessionFromRequest(r); valid {
+			return true, "oidc", sv.Username, &sv
+		}
+	}
+	return false, "none", "", nil
+}
+
+func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		got := r.Header.Get("Authorization")
-		if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+		if !s.authRequired() {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey, "local")))
+			return
+		}
+		ok, _, actor, _ := s.authenticateRequest(r)
+		if !ok {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey, actor)))
 	})
+}
+
+func (s *Server) handleAuthInfo(w http.ResponseWriter, r *http.Request) {
+	authReq := s.authRequired()
+	ok, method, _, sess := s.authenticateRequest(r)
+	if !authReq && !ok {
+		ok = true
+		method = "none"
+	}
+	providerName := "SSO"
+	if s.oidc != nil {
+		providerName = s.oidc.ProviderName()
+	}
+	var userPayload any
+	if sess != nil {
+		userPayload = map[string]string{
+			"subject":  sess.Subject,
+			"username": sess.Username,
+			"email":    sess.Email,
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auth_required":      authReq,
+		"authenticated":      ok,
+		"auth_method":        method,
+		"oidc_enabled":       s.oidcEnabled(),
+		"oidc_provider_name": providerName,
+		"token_auth_enabled": s.apiToken != "" || s.store.HasAPIKeys(),
+		"user":               userPayload,
+	})
+}
+
+func (s *Server) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.oidcEnabled() {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "OIDC is not enabled"})
+		return
+	}
+	s.oidc.HandleLogin(w, r)
+}
+
+func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
+	if !s.oidcEnabled() {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "OIDC is not enabled"})
+		return
+	}
+	s.oidc.HandleCallback(w, r)
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	if s.oidc != nil {
+		s.oidc.HandleLogout(w, r)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.SessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "logged_out"})
+}
+
+func (s *Server) handleListKeys(w http.ResponseWriter, _ *http.Request) {
+	keys, err := s.store.ListAPIKeys()
+	if err != nil {
+		slog.Error("failed to list API keys", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list API keys"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
+func (s *Server) handleCreateKey(w http.ResponseWriter, r *http.Request) {
+	if !requireJSONContentType(w, r) {
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON body"})
+		return
+	}
+	actor, _ := r.Context().Value(actorCtxKey).(string)
+	meta, rawKey, err := s.store.CreateAPIKey(req.Name, actor)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"key":   meta,
+		"token": rawKey,
+	})
+}
+
+func (s *Server) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.store.RevokeAPIKey(id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "API key not found"})
+			return
+		}
+		slog.Error("failed to revoke API key", "err", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to revoke API key"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -152,7 +309,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		"feeds":           feedStatuses,
 		"cast_devices":    castDevices,
 		"home_assistant":  haStatus,
-		"auth_configured": s.apiToken != "",
+		"auth_configured": s.authRequired(),
+		"oidc_enabled":    s.oidcEnabled(),
 	})
 }
 

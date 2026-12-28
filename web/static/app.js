@@ -1,5 +1,7 @@
 import {
   escapeHtml,
+  formatAuthLabel,
+  formatKeyPrefix,
   formatRelativeTime,
   normalizeArtistInput,
   verdictBadgeClass,
@@ -19,10 +21,64 @@ function showError(message) {
   banner.classList.remove('hidden');
 }
 
-function setAuthPromptVisible(visible) {
+function setAuthPromptVisible(visible, info = null) {
   const panel = document.getElementById('auth-panel');
   if (!panel) return;
   panel.classList.toggle('hidden', !visible);
+  if (!info) return;
+
+  const oidcBox = document.getElementById('oidc-login-box');
+  const oidcLink = document.getElementById('oidc-login-link');
+  const tokenDetails = document.getElementById('token-login-details');
+  if (info.oidc_enabled) {
+    oidcBox.classList.remove('hidden');
+    oidcLink.textContent = `Sign in with ${info.oidc_provider_name || 'SSO'}`;
+    tokenDetails.open = false;
+  } else {
+    oidcBox.classList.add('hidden');
+    tokenDetails.open = true;
+  }
+}
+
+function updateAuthChrome(info) {
+  const userBadge = document.getElementById('user-badge');
+  const userLabel = document.getElementById('user-label');
+  const keysPanel = document.getElementById('api-keys-panel');
+
+  if (info.authenticated && info.auth_method === 'oidc' && info.user) {
+    userLabel.textContent = formatAuthLabel(info.user);
+    userBadge.classList.remove('hidden');
+  } else {
+    userBadge.classList.add('hidden');
+  }
+  keysPanel.classList.toggle('hidden', !info.authenticated);
+}
+
+function renderAPIKeys(keys) {
+  const tbody = document.getElementById('api-keys-body');
+  if (!keys || keys.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">No API keys generated yet.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = keys.map((k) => `
+    <tr>
+      <td>${escapeHtml(k.name)}</td>
+      <td><code>${escapeHtml(formatKeyPrefix(k.prefix))}</code></td>
+      <td class="muted">${escapeHtml(formatRelativeTime(k.created_at))}</td>
+      <td class="muted">${escapeHtml(formatRelativeTime(k.last_used))}</td>
+      <td><button class="btn btn-small btn-danger" data-revoke-key="${escapeHtml(k.id)}">Revoke</button></td>
+    </tr>
+  `).join('');
+}
+
+async function fetchAuthInfo() {
+  const token = sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  const headers = token ? { Authorization: `Bearer ${token}` } : {};
+  const res = await fetch('/auth/info', { headers });
+  if (!res.ok) {
+    return { auth_required: false, authenticated: true, auth_method: 'none', oidc_enabled: false };
+  }
+  return res.json();
 }
 
 async function api(path, options = {}) {
@@ -35,8 +91,10 @@ async function api(path, options = {}) {
   const res = await fetch(path, { ...options, headers });
   if (res.status === 401) {
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    setAuthPromptVisible(true);
-    throw new Error('Unauthorized — enter your HUMAN_TRACKS_API_TOKEN above.');
+    const info = await fetchAuthInfo().catch(() => null);
+    setAuthPromptVisible(true, info);
+    if (info) updateAuthChrome(info);
+    throw new Error('Sign in or enter a valid API key to continue.');
   }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
@@ -105,10 +163,20 @@ function renderHistory(entries) {
 }
 
 async function refreshAll() {
-  const [status, lists, history] = await Promise.all([
+  const info = await fetchAuthInfo();
+  updateAuthChrome(info);
+  if (info.auth_required && !info.authenticated) {
+    setAuthPromptVisible(true, info);
+    showError('');
+    return;
+  }
+  setAuthPromptVisible(false, info);
+
+  const [status, lists, history, keysPayload] = await Promise.all([
     api('/api/v1/status'),
     api('/api/v1/lists'),
     api('/api/v1/history?limit=100'),
+    api('/api/v1/keys'),
   ]);
   showError('');
 
@@ -127,6 +195,7 @@ async function refreshAll() {
 
   renderLists(lists);
   renderHistory(history.entries);
+  renderAPIKeys(keysPayload.keys);
 }
 
 async function runAction(fn) {
@@ -211,7 +280,53 @@ document.addEventListener('click', (ev) => {
       });
       await refreshAll();
     });
+    return;
   }
+  const revoke = ev.target.closest('[data-revoke-key]');
+  if (revoke) {
+    runAction(async () => {
+      await api(`/api/v1/keys/${encodeURIComponent(revoke.dataset.revokeKey)}`, {
+        method: 'DELETE',
+      });
+      await refreshAll();
+    });
+  }
+});
+
+document.getElementById('logout-btn').addEventListener('click', () => {
+  runAction(async () => {
+    await fetch('/auth/logout', { method: 'POST' });
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    document.getElementById('new-key-banner').classList.add('hidden');
+    document.getElementById('new-key-value').textContent = '';
+    await refreshAll();
+  });
+});
+
+document.getElementById('create-key-form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const input = document.getElementById('new-key-name');
+  const name = input.value.trim();
+  if (!name) return;
+  runAction(async () => {
+    const res = await api('/api/v1/keys', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    input.value = '';
+    document.getElementById('new-key-value').textContent = res.token || '';
+    document.getElementById('new-key-banner').classList.remove('hidden');
+    await refreshAll();
+  });
+});
+
+document.getElementById('copy-new-key-btn').addEventListener('click', (ev) => {
+  const value = document.getElementById('new-key-value').textContent || '';
+  if (!value || !navigator.clipboard) return;
+  navigator.clipboard.writeText(value).then(() => {
+    ev.target.textContent = 'Copied';
+    setTimeout(() => { ev.target.textContent = 'Copy'; }, 1500);
+  }).catch(() => {});
 });
 
 document.getElementById('policy-form').addEventListener('submit', (ev) => {

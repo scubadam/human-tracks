@@ -20,18 +20,31 @@
         <p class="subtitle">Local-first AI music filter for Android Auto, YouTube Music, Google Home Cast &amp; Home Assistant</p>
       </div>
     </div>
-    <button id="sync-feeds-btn" class="btn btn-primary" type="button">Sync Feeds</button>
+    <div class="topbar-actions">
+      <div id="user-badge" class="user-badge hidden">
+        <span id="user-label" class="muted"></span>
+        <button id="logout-btn" class="btn btn-small" type="button">Sign out</button>
+      </div>
+      <button id="sync-feeds-btn" class="btn btn-primary" type="button">Sync Feeds</button>
+    </div>
   </header>
 
   <main class="container">
     <div id="error-banner" class="error-banner hidden" role="alert"></div>
 
     <section id="auth-panel" class="panel hidden">
-      <h2>API Token Required</h2>
-      <form id="auth-form" class="form-row">
-        <input id="auth-token-input" type="password" placeholder="Enter HUMAN_TRACKS_API_TOKEN" autocomplete="off" required>
-        <button class="btn btn-primary" type="submit">Unlock</button>
-      </form>
+      <h2>Sign In Required</h2>
+      <div id="oidc-login-box" class="oidc-login-box hidden">
+        <a id="oidc-login-link" class="btn btn-primary" href="/auth/oidc/login">Sign in with SSO</a>
+        <p class="muted">Use your identity provider / passkey to manage settings and generate API keys for the Android app.</p>
+      </div>
+      <details id="token-login-details" open>
+        <summary id="token-login-summary" class="muted">Use API Key or Token</summary>
+        <form id="auth-form" class="form-row auth-token-form">
+          <input id="auth-token-input" type="password" placeholder="Enter API key or HUMAN_TRACKS_API_TOKEN" autocomplete="off" required>
+          <button class="btn" type="submit">Unlock</button>
+        </form>
+      </details>
     </section>
 
     <section class="grid-cards" id="status-cards">
@@ -128,6 +141,38 @@
           <span id="policy-status" class="muted"></span>
         </form>
       </section>
+    </section>
+
+    <section id="api-keys-panel" class="panel hidden">
+      <div class="panel-head">
+        <h2>API Keys</h2>
+        <span class="muted">For Android Remote Server pairing &amp; automation</span>
+      </div>
+      <form id="create-key-form" class="form-row">
+        <input id="new-key-name" type="text" maxlength="80" placeholder="Key label (e.g., Pixel Phone / Android Auto)" required>
+        <button class="btn btn-primary" type="submit">Create Key</button>
+      </form>
+      <div id="new-key-banner" class="result-box key-banner hidden">
+        <div class="key-banner-head">
+          <strong>Copy your new API key now — it will not be shown again:</strong>
+          <button id="copy-new-key-btn" class="btn btn-small" type="button">Copy</button>
+        </div>
+        <code id="new-key-value" class="key-value"></code>
+      </div>
+      <div class="table-wrap key-table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Prefix</th>
+              <th>Created</th>
+              <th>Last Used</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="api-keys-body"></tbody>
+        </table>
+      </div>
     </section>
 
     <section class="panel">

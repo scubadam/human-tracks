@@ -107,7 +107,7 @@ func (c *Client) postJSON(ctx context.Context, path string, payload any, out any
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; HumanTracks/0.2.0; +https://github.com/scubadam/human-tracks)")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; HumanTracks/0.3.0; +https://github.com/scubadam/human-tracks)")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err

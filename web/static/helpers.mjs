@@ -32,3 +32,13 @@ export function normalizeArtistInput(raw) {
     .replace(/^@/, '')
     .trim();
 }
+
+export function formatAuthLabel(user) {
+  if (!user) return '';
+  return String(user.username || user.email || user.subject || '').trim();
+}
+
+export function formatKeyPrefix(prefix) {
+  const s = String(prefix ?? '').trim();
+  return s ? s : '—';
+}

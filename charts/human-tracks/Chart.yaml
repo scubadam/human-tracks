@@ -2,8 +2,8 @@ apiVersion: v2
 name: human-tracks
 description: Open-source AI music filter and auto-skipper for Android Auto, YouTube Music, Google Home Cast speakers, and Home Assistant.
 type: application
-version: 0.2.0
-appVersion: "0.2.0"
+version: 0.3.0
+appVersion: "0.3.0"
 icon: https://raw.githubusercontent.com/scubadam/human-tracks/main/web/static/icons/icon-512.png
 home: https://github.com/scubadam/human-tracks
 sources:

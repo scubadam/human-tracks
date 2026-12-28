@@ -35,3 +35,16 @@ data:
     home_assistant:
       enabled: {{ .Values.config.home_assistant.enabled }}
       url: {{ .Values.config.home_assistant.url | quote }}
+    {{- with .Values.config.oidc }}
+    oidc:
+      enabled: {{ .enabled }}
+      issuer_url: {{ .issuer_url | quote }}
+      client_id: {{ .client_id | quote }}
+      redirect_url: {{ .redirect_url | quote }}
+      provider_name: {{ .provider_name | default "SSO" | quote }}
+      allowed_users:
+        {{- toYaml (.allowed_users | default list) | nindent 8 }}
+      allowed_groups:
+        {{- toYaml (.allowed_groups | default list) | nindent 8 }}
+      session_hours: {{ .session_hours | default 168 }}
+    {{- end }}

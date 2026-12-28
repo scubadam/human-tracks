@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/scubadam/human-tracks/internal/auth"
 	"github.com/scubadam/human-tracks/internal/cast"
 	"github.com/scubadam/human-tracks/internal/config"
 	"github.com/scubadam/human-tracks/internal/engine"
@@ -132,6 +133,10 @@ func main() {
 	}()
 
 	srv := server.New(cfg.APIToken, st, feedIdx, eng, castWatcher, haWatcher, web.StaticFS())
+	if cfg.OIDC.Enabled {
+		srv.SetOIDC(auth.NewOIDCManager(cfg.OIDC, st, logger))
+		logger.Info("OIDC SSO enabled", "issuer", cfg.OIDC.IssuerURL, "provider", cfg.OIDC.ProviderName)
+	}
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           srv.Handler(),

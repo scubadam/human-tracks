@@ -47,8 +47,17 @@ config:
   home_assistant:
     enabled: false
     url: ""
+  oidc:
+    enabled: false
+    issuer_url: ""
+    client_id: ""
+    redirect_url: ""
+    provider_name: "SSO"
+    allowed_users: []
+    allowed_groups: []
+    session_hours: 168
 
-# Reference an existing Secret containing optional keys HUMAN_TRACKS_API_TOKEN and HA_TOKEN.
+# Reference an existing Secret containing optional keys HUMAN_TRACKS_API_TOKEN, HA_TOKEN, and OIDC_CLIENT_SECRET.
 existingSecret: ""
 
 resources:

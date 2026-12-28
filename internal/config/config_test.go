@@ -73,3 +73,52 @@ func TestValidateRejectsInvalidMode(t *testing.T) {
 		t.Fatal("expected error for invalid policy mode")
 	}
 }
+
+func TestOIDCConfigEnvAndValidation(t *testing.T) {
+	t.Setenv("OIDC_ISSUER_URL", "https://id.example.test")
+	t.Setenv("OIDC_CLIENT_ID", "human-tracks-client")
+	t.Setenv("OIDC_CLIENT_SECRET", "test-secret-value")
+	t.Setenv("OIDC_REDIRECT_URL", "https://app.example.test/auth/oidc/callback")
+	t.Setenv("OIDC_PROVIDER_NAME", "Pocket ID")
+	t.Setenv("OIDC_ALLOWED_USERS", "alice, bob@example.test")
+	t.Setenv("OIDC_ALLOWED_GROUPS", "admins, listeners")
+	t.Setenv("OIDC_SESSION_HOURS", "24")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.OIDC.Enabled {
+		t.Fatal("expected OIDC auto-enabled via env")
+	}
+	if cfg.OIDC.ProviderName != "Pocket ID" || cfg.OIDC.SessionHours != 24 {
+		t.Fatalf("unexpected OIDC metadata: %+v", cfg.OIDC)
+	}
+	if len(cfg.OIDC.AllowedUsers) != 2 || cfg.OIDC.AllowedUsers[1] != "bob@example.test" {
+		t.Fatalf("unexpected AllowedUsers: %+v", cfg.OIDC.AllowedUsers)
+	}
+	if len(cfg.OIDC.AllowedGroups) != 2 || cfg.OIDC.AllowedGroups[0] != "admins" {
+		t.Fatalf("unexpected AllowedGroups: %+v", cfg.OIDC.AllowedGroups)
+	}
+
+	bad := DefaultConfig()
+	bad.OIDC.Enabled = true
+	bad.OIDC.IssuerURL = "ftp://invalid.example.test"
+	bad.OIDC.ClientID = "c1"
+	bad.OIDC.RedirectURL = "https://app.example.test/auth/oidc/callback"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for non-http OIDC issuer_url")
+	}
+
+	bad.OIDC.IssuerURL = "https://id.example.test"
+	bad.OIDC.ClientID = ""
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for empty OIDC client_id")
+	}
+
+	bad.OIDC.ClientID = "c1"
+	bad.OIDC.RedirectURL = "not-a-url"
+	if err := bad.Validate(); err == nil {
+		t.Fatal("expected error for invalid OIDC redirect_url")
+	}
+}

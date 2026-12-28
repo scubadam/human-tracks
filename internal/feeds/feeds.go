@@ -438,7 +438,7 @@ func (idx *Index) fetchOne(ctx context.Context, src config.FeedSource) ([]Entry,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "HumanTracks/0.2.0 (+https://github.com/scubadam/human-tracks)")
+	req.Header.Set("User-Agent", "HumanTracks/0.3.0 (+https://github.com/scubadam/human-tracks)")
 	resp, err := idx.httpClient.Do(req)
 	if err != nil {
 		return nil, err

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   escapeHtml,
+  formatAuthLabel,
+  formatKeyPrefix,
   formatRelativeTime,
   normalizeArtistInput,
   verdictBadgeClass,
@@ -34,4 +36,12 @@ test('normalizeArtistInput strips YouTube Topic suffix and leading @', () => {
   assert.equal(normalizeArtistInput('Some Band - Topic'), 'Some Band');
   assert.equal(normalizeArtistInput('@synthetic_farm'), 'synthetic_farm');
   assert.equal(normalizeArtistInput('  Real Artist  '), 'Real Artist');
+});
+
+test('formatAuthLabel and formatKeyPrefix handle empty and populated values', () => {
+  assert.equal(formatAuthLabel(null), '');
+  assert.equal(formatAuthLabel({ username: 'listener', email: 'a@example.test' }), 'listener');
+  assert.equal(formatAuthLabel({ email: 'a@example.test' }), 'a@example.test');
+  assert.equal(formatKeyPrefix('htk_abcd1234...'), 'htk_abcd1234...');
+  assert.equal(formatKeyPrefix(''), '—');
 });

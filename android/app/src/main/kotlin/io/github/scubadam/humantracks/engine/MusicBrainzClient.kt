@@ -113,7 +113,7 @@ class MusicBrainzClient(
 
         val req = Request.Builder()
             .url("${baseUrl.trimEnd('/')}$path")
-            .header("User-Agent", "HumanTracks-Android/0.2.0 (+https://github.com/scubadam/human-tracks)")
+            .header("User-Agent", "HumanTracks-Android/0.3.0 (+https://github.com/scubadam/human-tracks)")
             .header("Accept", "application/json")
             .build()
 

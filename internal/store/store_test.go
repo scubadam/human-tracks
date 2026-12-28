@@ -209,3 +209,89 @@ func TestLegacyStateJSONMigrationToSQLite(t *testing.T) {
 		t.Fatalf("expected migrated totals (1, 1), got (%d, %d)", a, c)
 	}
 }
+
+func TestSessionsAndAPIKeysPersistence(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.DataDir = dir
+
+	s, err := Open(dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if s.HasAPIKeys() {
+		t.Fatal("expected no API keys initially")
+	}
+
+	// Session create, lookup, expiry, and delete.
+	tok, err := s.CreateSession("sub-1", "alice", "alice@example.test", time.Hour)
+	if err != nil {
+		t.Fatalf("CreateSession error = %v", err)
+	}
+	sess, ok := s.GetSession(tok)
+	if !ok || sess.Subject != "sub-1" || sess.Username != "alice" || sess.Email != "alice@example.test" {
+		t.Fatalf("unexpected session: (%+v, %v)", sess, ok)
+	}
+	expiredTok, err := s.CreateSession("sub-exp", "old", "", time.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, ok := s.GetSession(expiredTok); ok {
+		t.Fatal("expected expired session rejected")
+	}
+	if err := s.DeleteSession(tok); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.GetSession(tok); ok {
+		t.Fatal("expected deleted session rejected")
+	}
+
+	// API key create, validation, reopen persistence, and revocation.
+	if _, _, err := s.CreateAPIKey("", "alice"); err == nil {
+		t.Fatal("expected error for empty API key name")
+	}
+	meta, rawKey, err := s.CreateAPIKey("Android Auto Phone", "alice")
+	if err != nil {
+		t.Fatalf("CreateAPIKey error = %v", err)
+	}
+	if len(rawKey) < 20 || meta.Prefix == "" || meta.Name != "Android Auto Phone" || meta.CreatedBy != "alice" {
+		t.Fatalf("unexpected API key result: meta=%+v len(raw)=%d", meta, len(rawKey))
+	}
+	if !s.HasAPIKeys() {
+		t.Fatal("expected HasAPIKeys() == true")
+	}
+	got, ok := s.ValidateAPIKey(rawKey)
+	if !ok || got.ID != meta.ID || got.LastUsed == nil {
+		t.Fatalf("expected valid API key with last_used set, got (%+v, %v)", got, ok)
+	}
+	if _, ok := s.ValidateAPIKey(rawKey + "x"); ok {
+		t.Fatal("modified API key must be rejected")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := Open(dir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+	keys, err := s2.ListAPIKeys()
+	if err != nil || len(keys) != 1 || keys[0].ID != meta.ID {
+		t.Fatalf("expected 1 persisted API key, got %+v err=%v", keys, err)
+	}
+	if err := s2.RevokeAPIKey(meta.ID); err != nil {
+		t.Fatalf("RevokeAPIKey error = %v", err)
+	}
+	if err := s2.RevokeAPIKey(meta.ID); err == nil {
+		t.Fatal("expected error revoking already-deleted API key")
+	}
+	if _, ok := s2.ValidateAPIKey(rawKey); ok {
+		t.Fatal("revoked API key must be rejected")
+	}
+	if s2.HasAPIKeys() {
+		t.Fatal("expected HasAPIKeys() == false after revocation")
+	}
+}

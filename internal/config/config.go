@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -24,6 +26,7 @@ type Config struct {
 	Listen        string              `yaml:"listen" json:"listen"`
 	DataDir       string              `yaml:"data_dir" json:"data_dir"`
 	APIToken      string              `yaml:"api_token" json:"api_token,omitempty"`
+	OIDC          OIDCConfig          `yaml:"oidc" json:"oidc"`
 	Policy        PolicyConfig        `yaml:"policy" json:"policy"`
 	Lists         ListsConfig         `yaml:"lists" json:"lists"`
 	Feeds         []FeedSource        `yaml:"feeds" json:"feeds"`
@@ -31,6 +34,19 @@ type Config struct {
 	Cast          CastConfig          `yaml:"cast" json:"cast"`
 	HomeAssistant HomeAssistantConfig `yaml:"home_assistant" json:"home_assistant"`
 	Privacy       PrivacyConfig       `yaml:"privacy" json:"privacy"`
+}
+
+type OIDCConfig struct {
+	Enabled       bool     `yaml:"enabled" json:"enabled"`
+	IssuerURL     string   `yaml:"issuer_url" json:"issuer_url"`
+	ClientID      string   `yaml:"client_id" json:"client_id"`
+	ClientSecret  string   `yaml:"client_secret" json:"-"`
+	RedirectURL   string   `yaml:"redirect_url" json:"redirect_url"`
+	Scopes        []string `yaml:"scopes" json:"scopes"`
+	AllowedUsers  []string `yaml:"allowed_users" json:"allowed_users,omitempty"`
+	AllowedGroups []string `yaml:"allowed_groups" json:"allowed_groups,omitempty"`
+	ProviderName  string   `yaml:"provider_name" json:"provider_name,omitempty"`
+	SessionHours  int      `yaml:"session_hours" json:"session_hours"`
 }
 
 type PolicyConfig struct {
@@ -112,6 +128,14 @@ func DefaultConfig() Config {
 	return Config{
 		Listen:  "127.0.0.1:8080",
 		DataDir: "./data",
+		OIDC: OIDCConfig{
+			Enabled:       false,
+			Scopes:        []string{"openid", "profile", "email"},
+			AllowedUsers:  []string{},
+			AllowedGroups: []string{},
+			ProviderName:  "SSO",
+			SessionHours:  168,
+		},
 		Policy: PolicyConfig{
 			Mode:                      ModeConservative,
 			DefaultAction:             ActionSkipOnly,
@@ -210,6 +234,15 @@ func Load(path string) (Config, error) {
 		}
 	}
 	applyEnv(&cfg)
+	if len(cfg.OIDC.Scopes) == 0 {
+		cfg.OIDC.Scopes = []string{"openid", "profile", "email"}
+	}
+	if strings.TrimSpace(cfg.OIDC.ProviderName) == "" {
+		cfg.OIDC.ProviderName = "SSO"
+	}
+	if cfg.OIDC.SessionHours == 0 {
+		cfg.OIDC.SessionHours = 168
+	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, err
 	}
@@ -239,9 +272,52 @@ func applyEnv(cfg *Config) {
 		cfg.Providers.Webhook.URL = v
 		cfg.Providers.Webhook.Enabled = true
 	}
+	if v := strings.TrimSpace(os.Getenv("OIDC_ISSUER_URL")); v != "" {
+		cfg.OIDC.IssuerURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OIDC_CLIENT_ID")); v != "" {
+		cfg.OIDC.ClientID = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OIDC_CLIENT_SECRET")); v != "" {
+		cfg.OIDC.ClientSecret = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OIDC_REDIRECT_URL")); v != "" {
+		cfg.OIDC.RedirectURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OIDC_PROVIDER_NAME")); v != "" {
+		cfg.OIDC.ProviderName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OIDC_ALLOWED_USERS")); v != "" {
+		cfg.OIDC.AllowedUsers = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("OIDC_ALLOWED_GROUPS")); v != "" {
+		cfg.OIDC.AllowedGroups = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("OIDC_SESSION_HOURS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.OIDC.SessionHours = n
+		}
+	}
+	if strings.TrimSpace(cfg.OIDC.IssuerURL) != "" && strings.TrimSpace(cfg.OIDC.ClientID) != "" {
+		cfg.OIDC.Enabled = true
+	}
+}
+
+func splitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 func (c Config) Validate() error {
+	if err := c.OIDC.Validate(); err != nil {
+		return err
+	}
 	if err := c.Policy.Validate(); err != nil {
 		return err
 	}
@@ -250,6 +326,33 @@ func (c Config) Validate() error {
 	}
 	if c.Privacy.CacheTTLHours < 1 {
 		return fmt.Errorf("privacy.cache_ttl_hours must be >= 1")
+	}
+	return nil
+}
+
+func (o OIDCConfig) Validate() error {
+	if !o.Enabled {
+		return nil
+	}
+	if err := validateHTTPURL("oidc.issuer_url", o.IssuerURL); err != nil {
+		return err
+	}
+	if strings.TrimSpace(o.ClientID) == "" {
+		return fmt.Errorf("oidc.client_id must not be empty when oidc.enabled is true")
+	}
+	if err := validateHTTPURL("oidc.redirect_url", o.RedirectURL); err != nil {
+		return err
+	}
+	if o.SessionHours < 1 {
+		return fmt.Errorf("oidc.session_hours must be >= 1")
+	}
+	return nil
+}
+
+func validateHTTPURL(field, raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s must be a valid http(s) URL", field)
 	}
 	return nil
 }

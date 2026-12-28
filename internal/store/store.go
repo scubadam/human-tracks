@@ -179,7 +179,28 @@ CREATE TABLE IF NOT EXISTS history (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	ts_unix_nano INTEGER NOT NULL,
 	entry_json TEXT NOT NULL
-);`
+);
+CREATE TABLE IF NOT EXISTS sessions (
+	token_hash TEXT PRIMARY KEY,
+	subject TEXT NOT NULL,
+	username TEXT NOT NULL,
+	email TEXT NOT NULL,
+	created_at_unix_nano INTEGER NOT NULL,
+	expires_at_unix_nano INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires
+	ON sessions(expires_at_unix_nano);
+CREATE TABLE IF NOT EXISTS api_keys (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	prefix TEXT NOT NULL,
+	key_hash TEXT NOT NULL UNIQUE,
+	created_by TEXT NOT NULL,
+	created_at_unix_nano INTEGER NOT NULL,
+	last_used_unix_nano INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_hash
+	ON api_keys(key_hash);`
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("create store sqlite schema: %w", err)
 	}
