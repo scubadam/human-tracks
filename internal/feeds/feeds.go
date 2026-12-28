@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -55,6 +57,9 @@ type Snapshot struct {
 
 type Index struct {
 	mu         sync.RWMutex
+	db         *sql.DB
+	dbArtists  int
+	dbChannels int
 	perFeed    map[string][]Entry
 	byArtist   map[string]Entry
 	byChannel  map[string]Entry
@@ -295,9 +300,24 @@ func parseAuto(feedName string, data []byte) ([]Entry, error) {
 	return parseLineList(feedName, trimmed, true), nil
 }
 
-// ReplaceFeed replaces entries contributed by a single feed and rebuilds the merged maps
+// ReplaceFeed replaces entries contributed by a single feed and updates the index
 // so overlapping entries from other feeds are never dropped.
 func (idx *Index) ReplaceFeed(feedName string, entries []Entry, syncedAt time.Time) {
+	idx.mu.RLock()
+	db := idx.db
+	idx.mu.RUnlock()
+	if db != nil {
+		if err := idx.replaceFeedDB(db, feedName, entries, syncedAt); err != nil {
+			slog.Warn("failed to persist feed entries to sqlite", "feed", feedName, "err", err)
+			idx.mu.Lock()
+			st := idx.statuses[feedName]
+			st.LastError = err.Error()
+			idx.statuses[feedName] = st
+			idx.mu.Unlock()
+		}
+		return
+	}
+
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
@@ -347,19 +367,20 @@ func (idx *Index) rebuildLocked() {
 	idx.byChannel = byC
 }
 
-// SyncAll fetches all enabled feeds concurrently and updates the index atomically per feed.
+// SyncAll fetches all enabled feeds sequentially and updates the index atomically per feed.
 func (idx *Index) SyncAll(ctx context.Context) error {
 	return idx.syncMatching(ctx, func(config.FeedSource) bool { return true })
 }
 
-// SyncDue refreshes only enabled feeds whose configured SyncIntervalHours has elapsed.
+// SyncDue refreshes only enabled feeds whose configured SyncIntervalHours has elapsed
+// or that have not yet populated any entries.
 func (idx *Index) SyncDue(ctx context.Context) error {
 	now := time.Now().UTC()
 	return idx.syncMatching(ctx, func(s config.FeedSource) bool {
 		idx.mu.RLock()
 		st := idx.statuses[s.Name]
 		idx.mu.RUnlock()
-		if st.LastSync.IsZero() {
+		if st.LastSync.IsZero() || st.EntryCount == 0 {
 			return true
 		}
 		interval := time.Duration(s.SyncIntervalHours) * time.Hour
@@ -372,34 +393,36 @@ func (idx *Index) SyncDue(ctx context.Context) error {
 
 func (idx *Index) syncMatching(ctx context.Context, shouldSync func(config.FeedSource) bool) error {
 	var firstErr error
-	var errMu sync.Mutex
-	var wg sync.WaitGroup
-
 	for _, src := range idx.sources {
 		if !src.Enabled || strings.TrimSpace(src.URL) == "" || !shouldSync(src) {
 			continue
 		}
-		wg.Add(1)
-		go func(s config.FeedSource) {
-			defer wg.Done()
-			entries, err := idx.fetchOne(ctx, s)
-			if err != nil {
-				idx.mu.Lock()
-				st := idx.statuses[s.Name]
-				st.LastError = err.Error()
-				idx.statuses[s.Name] = st
-				idx.mu.Unlock()
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("feed %s: %w", s.Name, err)
-				}
-				errMu.Unlock()
-				return
+		if err := ctx.Err(); err != nil {
+			if firstErr == nil {
+				firstErr = err
 			}
-			idx.ReplaceFeed(s.Name, entries, time.Now().UTC())
-		}(src)
+			break
+		}
+		entries, err := idx.fetchOne(ctx, src)
+		if err != nil {
+			idx.mu.Lock()
+			db := idx.db
+			st := idx.statuses[src.Name]
+			st.LastError = err.Error()
+			idx.statuses[src.Name] = st
+			idx.mu.Unlock()
+			if db != nil {
+				if pErr := idx.persistFeedErrorDB(db, src.Name, st, st.LastError); pErr != nil {
+					slog.Warn("failed to persist feed sync error", "feed", src.Name, "err", pErr)
+				}
+			}
+			if firstErr == nil {
+				firstErr = fmt.Errorf("feed %s: %w", src.Name, err)
+			}
+			continue
+		}
+		idx.ReplaceFeed(src.Name, entries, time.Now().UTC())
 	}
-	wg.Wait()
 	return firstErr
 }
 
@@ -415,7 +438,7 @@ func (idx *Index) fetchOne(ctx context.Context, src config.FeedSource) ([]Entry,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "HumanTracks/0.1.0 (+https://github.com/scubadam/human-tracks)")
+	req.Header.Set("User-Agent", "HumanTracks/0.2.0 (+https://github.com/scubadam/human-tracks)")
 	resp, err := idx.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -440,6 +463,11 @@ func (idx *Index) LookupChannel(channelIDOrHandle string, minScore int) (Entry, 
 		return Entry{}, false
 	}
 	idx.mu.RLock()
+	db := idx.db
+	if db != nil {
+		idx.mu.RUnlock()
+		return lookupChannelDB(db, key, minScore)
+	}
 	defer idx.mu.RUnlock()
 	e, ok := idx.byChannel[key]
 	if !ok || e.Score < minScore {
@@ -454,6 +482,11 @@ func (idx *Index) LookupArtist(artist string, minScore int) (Entry, bool) {
 		return Entry{}, false
 	}
 	idx.mu.RLock()
+	db := idx.db
+	if db != nil {
+		idx.mu.RUnlock()
+		return lookupArtistDB(db, key, minScore)
+	}
 	defer idx.mu.RUnlock()
 	e, ok := idx.byArtist[key]
 	if !ok || e.Score < minScore {
@@ -479,6 +512,9 @@ func (idx *Index) Statuses() []FeedStatus {
 func (idx *Index) Totals() (artists, channels int) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
+	if idx.db != nil {
+		return idx.dbArtists, idx.dbChannels
+	}
 	return len(idx.byArtist), len(idx.byChannel)
 }
 

@@ -2,9 +2,17 @@ package feeds
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/scubadam/human-tracks/internal/config"
 )
@@ -144,5 +152,181 @@ func TestSyncAllFetchesHTTPFeeds(t *testing.T) {
 	}
 	if _, ok := idx.LookupArtist("Custom Blocked Band", 6); !ok {
 		t.Error("expected Custom Blocked Band from auto-parsed TXT feed")
+	}
+}
+
+func openTestSQLiteDB(t *testing.T, path string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	for _, p := range []string{
+		`PRAGMA journal_mode = WAL`,
+		`PRAGMA synchronous = NORMAL`,
+		`PRAGMA busy_timeout = 5000`,
+		`PRAGMA temp_store = MEMORY`,
+		`PRAGMA cache_size = -4000`,
+	} {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			t.Fatalf("pragma %q: %v", p, err)
+		}
+	}
+	return db
+}
+
+func TestSQLiteIndexQueryPlanPrecedencePersistenceAndMemory(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "feeds.db")
+	db := openTestSQLiteDB(t, dbPath)
+
+	failFeed := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/fail-later.txt" {
+			if failFeed {
+				http.Error(w, "upstream outage", http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte("UC4444444444444444444444\n"))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	sources := []config.FeedSource{
+		{Name: "feed-a", URL: srv.URL + "/a.json", Format: FormatMankidevJSON, Enabled: true},
+		{Name: "feed-b", URL: srv.URL + "/b.json", Format: FormatMankidevJSON, Enabled: true},
+		{Name: "flaky", URL: srv.URL + "/fail-later.txt", Format: FormatAiSListTxt, Enabled: true},
+	}
+	idx := NewIndex(sources, srv.Client())
+	if err := idx.AttachDB(db); err != nil {
+		t.Fatalf("AttachDB error = %v", err)
+	}
+
+	// 1. Verify EXPLAIN QUERY PLAN uses partial composite indexes with zero table scans.
+	for name, tc := range map[string]struct {
+		query string
+		args  []any
+	}{
+		"LookupArtist":  {query: lookupArtistSQL, args: []any{"synth artist", 6}},
+		"LookupChannel": {query: lookupChannelSQL, args: []any{"UC1234567890abcdef", 6, "UC1234567890abcdef", 6}},
+	} {
+		rows, err := db.Query("EXPLAIN QUERY PLAN "+tc.query, tc.args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN %s error = %v", name, err)
+		}
+		var planLines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				_ = rows.Close()
+				t.Fatalf("scan EXPLAIN %s: %v", name, err)
+			}
+			planLines = append(planLines, detail)
+		}
+		_ = rows.Close()
+		plan := strings.Join(planLines, " | ")
+		if strings.Contains(plan, "SCAN feed_entries") {
+			t.Fatalf("%s unexpectedly performed full table scan: %s", name, plan)
+		}
+		if !strings.Contains(plan, "USING INDEX") {
+			t.Fatalf("%s did not use an index: %s", name, plan)
+		}
+	}
+
+	// 2. Verify normalization, case-sensitivity, score precedence, and per-feed retention.
+	now := time.Now().UTC()
+	idx.ReplaceFeed("feed-a", []Entry{
+		{Name: "Overlap   Act - Topic", ChannelID: "UCAAAAAAAAAAAAAAAAAAAAAA", Score: 3},
+		{Name: "Handle Act", Handle: "@MixedCaseHandle", Score: 8, Signals: []string{"sig_a"}},
+	}, now)
+	idx.ReplaceFeed("feed-b", []Entry{
+		{Name: "overlap act", ChannelID: "UCAAAAAAAAAAAAAAAAAAAAAA", Score: 9, Signals: []string{"sig_b"}},
+	}, now)
+
+	if e, ok := idx.LookupArtist("Overlap Act - Topic", 6); !ok || e.Feed != "feed-b" || e.Score != 9 {
+		t.Fatalf("expected highest score entry from feed-b, got (%+v, %v)", e, ok)
+	}
+	if _, ok := idx.LookupChannel("UCaaaaaaaaaaaaaaaaaaaaaa", 6); ok {
+		t.Fatal("UC channel ID lookup must remain case-sensitive")
+	}
+	if _, ok := idx.LookupChannel("@mixedcasehandle", 6); !ok {
+		t.Fatal("@handle lookup must be case-insensitive")
+	}
+	idx.ReplaceFeed("feed-b", nil, now)
+	if e, ok := idx.LookupArtist("overlap act", 1); !ok || e.Feed != "feed-a" || e.Score != 3 {
+		t.Fatalf("expected feed-a entry preserved after feed-b cleared, got (%+v, %v)", e, ok)
+	}
+
+	// 3. Verify failed sync keeps existing SQLite rows intact.
+	if err := idx.syncMatching(context.Background(), func(s config.FeedSource) bool { return s.Name == "flaky" }); err != nil {
+		t.Fatalf("initial flaky sync error = %v", err)
+	}
+	failFeed = true
+	if err := idx.syncMatching(context.Background(), func(s config.FeedSource) bool { return s.Name == "flaky" }); err == nil {
+		t.Fatal("expected error on simulated feed outage")
+	}
+	if _, ok := idx.LookupChannel("UC4444444444444444444444", 1); !ok {
+		t.Fatal("failed sync must retain prior SQLite rows")
+	}
+
+	// 4. Verify persistence across DB close + reopen.
+	if err := db.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+	db2 := openTestSQLiteDB(t, dbPath)
+	t.Cleanup(func() { _ = db2.Close() })
+	idx2 := NewIndex(sources, srv.Client())
+	if err := idx2.AttachDB(db2); err != nil {
+		t.Fatalf("reattach db2: %v", err)
+	}
+	if _, ok := idx2.LookupChannel("UC4444444444444444444444", 1); !ok {
+		t.Fatal("expected SQLite feed rows persisted after reopen")
+	}
+	foundErr := false
+	for _, st := range idx2.Statuses() {
+		if st.Name == "flaky" && strings.Contains(st.LastError, "502") {
+			foundErr = true
+		}
+	}
+	if !foundErr {
+		t.Fatalf("expected persisted LastError for flaky feed, got %+v", idx2.Statuses())
+	}
+
+	// 5. Verify 120,000 entries live in SQLite with low Go heap and fast indexed lookups.
+	big := make([]Entry, 0, 120000)
+	for i := 0; i < 20000; i++ {
+		big = append(big, Entry{Name: fmt.Sprintf("Synthetic Artist %d", i), Score: 8})
+	}
+	for i := 0; i < 100000; i++ {
+		big = append(big, Entry{ChannelID: fmt.Sprintf("UC%022d", i), Score: 10})
+	}
+	idx2.ReplaceFeed("feed-b", big, now)
+	big = nil
+	runtime.GC()
+
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if ms.HeapAlloc >= 30<<20 {
+		t.Fatalf("expected Go HeapAlloc < 30 MiB with 120k SQLite entries, got %.2f MiB", float64(ms.HeapAlloc)/(1024*1024))
+	}
+
+	start := time.Now()
+	if _, ok := idx2.LookupArtist("Synthetic Artist 19999 - Topic", 6); !ok {
+		t.Fatal("expected indexed hit for synthetic artist")
+	}
+	if _, ok := idx2.LookupChannel("UC0000000000000000099999", 6); !ok {
+		t.Fatal("expected indexed hit for synthetic channel")
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("indexed lookups took unexpectedly long: %v", elapsed)
+	}
+	a, c := idx2.Totals()
+	if a < 20000 || c < 100000 {
+		t.Fatalf("unexpected totals after 120k load: artists=%d channels=%d", a, c)
 	}
 }

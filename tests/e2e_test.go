@@ -200,7 +200,11 @@ func TestEndToEndFeedsCastHAAndAPIOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	feedIdx := feeds.NewIndex(cfg.Feeds, extSrv.Client())
+	if err := feedIdx.AttachDB(st.DB()); err != nil {
+		t.Fatalf("AttachDB failed: %v", err)
+	}
 	if err := feedIdx.SyncAll(context.Background()); err != nil {
 		t.Fatalf("SyncAll failed: %v", err)
 	}

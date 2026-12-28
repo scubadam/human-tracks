@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -11,6 +13,8 @@ import (
 	"sync"
 	"time"
 
+	_ "modernc.org/sqlite"
+
 	"github.com/scubadam/human-tracks/internal/config"
 	"github.com/scubadam/human-tracks/internal/feeds"
 	"github.com/scubadam/human-tracks/internal/normalize"
@@ -19,6 +23,12 @@ import (
 const (
 	maxListEntries    = 1000
 	maxListValueBytes = 512
+
+	sqliteFilename      = "human-tracks.db"
+	legacyStateFilename = "state.json"
+	kvPolicyKey         = "policy"
+	kvListsKey          = "lists"
+	kvMigratedStateKey  = "migrated_state_json"
 )
 
 type CachedVerdict struct {
@@ -55,11 +65,13 @@ type PersistedState struct {
 
 type Store struct {
 	mu                sync.RWMutex
-	path              string
+	db                *sql.DB
+	dbPath            string
 	keepHistory       bool
 	maxHistoryEntries int
 	cacheTTL          time.Duration
-	state             PersistedState
+	policy            config.PolicyConfig
+	lists             config.ListsConfig
 }
 
 func Open(dataDir string, initial config.Config) (*Store, error) {
@@ -69,72 +81,407 @@ func Open(dataDir string, initial config.Config) (*Store, error) {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return nil, fmt.Errorf("create data dir %q: %w", dataDir, err)
 	}
-	path := filepath.Join(dataDir, "state.json")
+	dbPath := filepath.Join(dataDir, sqliteFilename)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", dbPath, err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if err := configureSQLite(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := ensureStoreSchema(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := feeds.EnsureSQLiteSchema(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	_ = os.Chmod(dbPath, 0o600)
+
 	s := &Store{
-		path:              path,
+		db:                db,
+		dbPath:            dbPath,
 		keepHistory:       initial.Privacy.KeepHistory,
 		maxHistoryEntries: initial.Privacy.MaxHistoryEntries,
 		cacheTTL:          time.Duration(initial.Privacy.CacheTTLHours) * time.Hour,
-		state: PersistedState{
-			Policy:  initial.Policy,
-			Lists:   cloneLists(initial.Lists),
-			Cache:   make(map[string]CachedVerdict),
-			History: []HistoryEntry{},
-		},
+		policy:            clonePolicy(initial.Policy),
+		lists:             cloneLists(initial.Lists),
 	}
 
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		var loaded PersistedState
-		if err := json.Unmarshal(raw, &loaded); err != nil {
-			return nil, fmt.Errorf("parse state %q: %w", path, err)
+	if err := s.migrateLegacyStateIfNeeded(filepath.Join(dataDir, legacyStateFilename), initial); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.loadCoreState(initial); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
+func (s *Store) Close() error {
+	if s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func configureSQLite(db *sql.DB) error {
+	pragmas := []string{
+		`PRAGMA journal_mode = WAL`,
+		`PRAGMA synchronous = NORMAL`,
+		`PRAGMA busy_timeout = 5000`,
+		`PRAGMA temp_store = MEMORY`,
+		`PRAGMA cache_size = -4000`,
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			return fmt.Errorf("apply sqlite pragma %q: %w", p, err)
 		}
-		if loaded.Policy.Mode != "" {
-			if err := loaded.Policy.Validate(); err == nil {
-				s.state.Policy = loaded.Policy
+	}
+	return nil
+}
+
+func ensureStoreSchema(db *sql.DB) error {
+	const schema = `
+CREATE TABLE IF NOT EXISTS kv_state (
+	key TEXT PRIMARY KEY,
+	value_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verdict_cache (
+	cache_key TEXT PRIMARY KEY,
+	artist_key TEXT NOT NULL,
+	channel_key TEXT NOT NULL,
+	verdict TEXT NOT NULL,
+	action TEXT NOT NULL,
+	matched_rule TEXT NOT NULL,
+	reasons_json TEXT NOT NULL,
+	cached_at_unix_nano INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verdict_cache_artist
+	ON verdict_cache(artist_key)
+	WHERE artist_key != '';
+CREATE INDEX IF NOT EXISTS idx_verdict_cache_channel
+	ON verdict_cache(channel_key)
+	WHERE channel_key != '';
+CREATE INDEX IF NOT EXISTS idx_verdict_cache_ts
+	ON verdict_cache(cached_at_unix_nano);
+CREATE TABLE IF NOT EXISTS history (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ts_unix_nano INTEGER NOT NULL,
+	entry_json TEXT NOT NULL
+);`
+	if _, err := db.Exec(schema); err != nil {
+		return fmt.Errorf("create store sqlite schema: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) migrateLegacyStateIfNeeded(legacyPath string, initial config.Config) error {
+	var marker string
+	err := s.db.QueryRow(`SELECT value_json FROM kv_state WHERE key = ?`, kvMigratedStateKey).Scan(&marker)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check legacy state migration marker: %w", err)
+	}
+
+	raw, err := os.ReadFile(legacyPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read legacy state %q: %w", legacyPath, err)
+	}
+
+	var loaded PersistedState
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return fmt.Errorf("parse legacy state %q: %w", legacyPath, err)
+	}
+
+	pol := initial.Policy
+	if loaded.Policy.Mode != "" {
+		if err := loaded.Policy.Validate(); err == nil {
+			pol = loaded.Policy
+		}
+	}
+	lists := mergeLists(initial.Lists, loaded.Lists)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin legacy migration tx: %w", err)
+	}
+	if err := upsertKVTx(tx, kvPolicyKey, pol); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := upsertKVTx(tx, kvListsKey, lists); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+
+	now := time.Now().UTC()
+	cacheStmt, err := tx.Prepare(`
+INSERT OR REPLACE INTO verdict_cache
+	(cache_key, artist_key, channel_key, verdict, action, matched_rule, reasons_json, cached_at_unix_nano)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	for k, cv := range loaded.Cache {
+		if k == "" || (!cv.CachedAt.IsZero() && now.Sub(cv.CachedAt) > s.cacheTTL) {
+			continue
+		}
+		cachedAt := cv.CachedAt
+		if cachedAt.IsZero() {
+			cachedAt = now
+		}
+		reasonsJSON := encodeReasons(cv.Reasons)
+		if _, err := cacheStmt.Exec(k, cv.ArtistKey, cv.ChannelKey, cv.Verdict, cv.Action, cv.MatchedRule, reasonsJSON, cachedAt.UTC().UnixNano()); err != nil {
+			_ = cacheStmt.Close()
+			_ = tx.Rollback()
+			return fmt.Errorf("migrate cache entry %q: %w", k, err)
+		}
+	}
+	_ = cacheStmt.Close()
+
+	// Legacy History stores newest first; insert oldest first so ORDER BY id DESC matches.
+	if len(loaded.History) > 0 {
+		limit := len(loaded.History)
+		if s.maxHistoryEntries > 0 && limit > s.maxHistoryEntries {
+			limit = s.maxHistoryEntries
+		}
+		histStmt, err := tx.Prepare(`INSERT INTO history (ts_unix_nano, entry_json) VALUES (?, ?)`)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		for i := limit - 1; i >= 0; i-- {
+			entry := loaded.History[i]
+			if entry.Timestamp.IsZero() {
+				entry.Timestamp = now
+			}
+			b, err := json.Marshal(entry)
+			if err != nil {
+				_ = histStmt.Close()
+				_ = tx.Rollback()
+				return fmt.Errorf("marshal migrated history entry: %w", err)
+			}
+			if _, err := histStmt.Exec(entry.Timestamp.UTC().UnixNano(), string(b)); err != nil {
+				_ = histStmt.Close()
+				_ = tx.Rollback()
+				return fmt.Errorf("migrate history entry: %w", err)
 			}
 		}
-		if loaded.Cache == nil {
-			loaded.Cache = make(map[string]CachedVerdict)
-		}
-		if loaded.History == nil {
-			loaded.History = []HistoryEntry{}
-		}
-		s.state.Lists = mergeLists(initial.Lists, loaded.Lists)
-		s.state.Cache = loaded.Cache
-		s.state.History = loaded.History
-		s.state.FeedSnapshot = loaded.FeedSnapshot
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read state %q: %w", path, err)
+		_ = histStmt.Close()
 	}
 
-	return s, nil
+	if loaded.FeedSnapshot != nil {
+		if err := migrateFeedSnapshotTx(tx, *loaded.FeedSnapshot); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(`
+INSERT INTO kv_state (key, value_json) VALUES (?, '1')
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, kvMigratedStateKey); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit legacy migration tx: %w", err)
+	}
+
+	migratedPath := legacyPath + ".migrated"
+	if err := os.Rename(legacyPath, migratedPath); err != nil {
+		slog.Warn("failed to rename migrated state.json", "from", legacyPath, "to", migratedPath, "err", err)
+	} else {
+		slog.Info("migrated legacy state.json to sqlite", "db", s.dbPath, "backup", migratedPath)
+	}
+	return nil
+}
+
+func migrateFeedSnapshotTx(tx *sql.Tx, snap feeds.Snapshot) error {
+	feedStmt, err := tx.Prepare(`
+INSERT INTO feed_entries (feed, artist_key, channel_key, handle_key, name, channel_id, handle, score, signals_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(snap.ByArtist)+len(snap.ByChannel))
+	insertUnique := func(e feeds.Entry) error {
+		sig := e.Feed + "|" + e.Name + "|" + e.ChannelID + "|" + e.Handle
+		if _, ok := seen[sig]; ok {
+			return nil
+		}
+		seen[sig] = struct{}{}
+		ak := normalize.ArtistKey(e.Name)
+		ck := normalize.ChannelKey(e.ChannelID)
+		hk := normalize.ChannelKey(e.Handle)
+		if ak == "" && ck == "" && hk == "" {
+			return nil
+		}
+		sigJSON := "[]"
+		if len(e.Signals) > 0 {
+			if b, err := json.Marshal(e.Signals); err == nil {
+				sigJSON = string(b)
+			}
+		}
+		_, err := feedStmt.Exec(e.Feed, ak, ck, hk, e.Name, e.ChannelID, e.Handle, e.Score, sigJSON)
+		return err
+	}
+	for _, e := range snap.ByArtist {
+		if err := insertUnique(e); err != nil {
+			_ = feedStmt.Close()
+			return fmt.Errorf("migrate feed artist entry: %w", err)
+		}
+	}
+	for _, e := range snap.ByChannel {
+		if err := insertUnique(e); err != nil {
+			_ = feedStmt.Close()
+			return fmt.Errorf("migrate feed channel entry: %w", err)
+		}
+	}
+	_ = feedStmt.Close()
+
+	for _, st := range snap.Statuses {
+		enabledInt := 0
+		if st.Enabled {
+			enabledInt = 1
+		}
+		var syncNano int64
+		if !st.LastSync.IsZero() {
+			syncNano = st.LastSync.UTC().UnixNano()
+		}
+		if _, err := tx.Exec(`
+INSERT INTO feed_statuses (name, url, format, enabled, entry_count, last_sync_unix_nano, last_error)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(name) DO UPDATE SET
+	url = excluded.url,
+	format = excluded.format,
+	enabled = excluded.enabled,
+	entry_count = excluded.entry_count,
+	last_sync_unix_nano = excluded.last_sync_unix_nano,
+	last_error = excluded.last_error`,
+			st.Name, st.URL, st.Format, enabledInt, st.EntryCount, syncNano, st.LastError); err != nil {
+			return fmt.Errorf("migrate feed status %q: %w", st.Name, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) loadCoreState(initial config.Config) error {
+	var polJSON string
+	err := s.db.QueryRow(`SELECT value_json FROM kv_state WHERE key = ?`, kvPolicyKey).Scan(&polJSON)
+	if err == nil {
+		var loaded config.PolicyConfig
+		if err := json.Unmarshal([]byte(polJSON), &loaded); err == nil && loaded.Mode != "" && loaded.Validate() == nil {
+			s.policy = clonePolicy(loaded)
+		} else {
+			if err := s.saveKV(kvPolicyKey, s.policy); err != nil {
+				return err
+			}
+		}
+	} else if errors.Is(err, sql.ErrNoRows) {
+		if err := s.saveKV(kvPolicyKey, s.policy); err != nil {
+			return err
+		}
+	} else {
+		return fmt.Errorf("load policy from sqlite: %w", err)
+	}
+
+	var listsJSON string
+	err = s.db.QueryRow(`SELECT value_json FROM kv_state WHERE key = ?`, kvListsKey).Scan(&listsJSON)
+	if err == nil {
+		var saved config.ListsConfig
+		if err := json.Unmarshal([]byte(listsJSON), &saved); err != nil {
+			return fmt.Errorf("parse lists from sqlite: %w", err)
+		}
+		s.lists = mergeLists(initial.Lists, saved)
+		if err := s.saveKV(kvListsKey, s.lists); err != nil {
+			return err
+		}
+	} else if errors.Is(err, sql.ErrNoRows) {
+		if err := s.saveKV(kvListsKey, s.lists); err != nil {
+			return err
+		}
+	} else {
+		return fmt.Errorf("load lists from sqlite: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) saveKV(key string, val any) error {
+	b, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`
+INSERT INTO kv_state (key, value_json) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, key, string(b))
+	return err
+}
+
+func upsertKVTx(tx *sql.Tx, key string, val any) error {
+	b, err := json.Marshal(val)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`
+INSERT INTO kv_state (key, value_json) VALUES (?, ?)
+ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`, key, string(b))
+	return err
 }
 
 func (s *Store) Policy() config.PolicyConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	p := s.state.Policy
-	p.DisclosurePatterns = append([]string(nil), p.DisclosurePatterns...)
-	return p
+	return clonePolicy(s.policy)
 }
 
 func (s *Store) SetPolicy(p config.PolicyConfig) error {
 	if err := p.Validate(); err != nil {
 		return err
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	if err := upsertKVTx(tx, kvPolicyKey, p); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	// Policy changes invalidate cached verdicts immediately.
+	if _, err := tx.Exec(`DELETE FROM verdict_cache`); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
 	s.mu.Lock()
-	s.state.Policy = p
-	s.state.Cache = make(map[string]CachedVerdict) // Policy changes invalidate cached verdicts immediately.
-	err := s.saveLocked()
+	s.policy = clonePolicy(p)
 	s.mu.Unlock()
-	return err
+	return nil
 }
 
 func (s *Store) Lists() config.ListsConfig {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return cloneLists(s.state.Lists)
+	return cloneLists(s.lists)
 }
 
 func (s *Store) ModifyList(target string, add bool, kind string, value string) error {
@@ -154,20 +501,21 @@ func (s *Store) ModifyList(target string, add bool, kind string, value string) e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	next := cloneLists(s.lists)
 	var slicePtr *[]string
 	switch target + ":" + kind {
 	case "allow:artist":
-		slicePtr = &s.state.Lists.AllowArtists
+		slicePtr = &next.AllowArtists
 	case "allow:channel_id":
-		slicePtr = &s.state.Lists.AllowChannelIDs
+		slicePtr = &next.AllowChannelIDs
 	case "allow:pattern":
-		slicePtr = &s.state.Lists.AllowPatterns
+		slicePtr = &next.AllowPatterns
 	case "block:artist":
-		slicePtr = &s.state.Lists.BlockArtists
+		slicePtr = &next.BlockArtists
 	case "block:channel_id":
-		slicePtr = &s.state.Lists.BlockChannelIDs
+		slicePtr = &next.BlockChannelIDs
 	case "block:pattern":
-		slicePtr = &s.state.Lists.BlockPatterns
+		slicePtr = &next.BlockPatterns
 	default:
 		return fmt.Errorf("invalid list target/kind %q/%q", target, kind)
 	}
@@ -206,20 +554,34 @@ func (s *Store) ModifyList(target string, add bool, kind string, value string) e
 		*slicePtr = filtered
 	}
 
-	// Instant exact invalidation (full cache reset for regex patterns).
-	if kind == "pattern" {
-		s.state.Cache = make(map[string]CachedVerdict)
-	} else {
-		for k, cv := range s.state.Cache {
-			if k == norm ||
-				(kind == "artist" && cv.ArtistKey == norm) ||
-				(kind == "channel_id" && cv.ChannelKey == norm) {
-				delete(s.state.Cache, k)
-			}
-		}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	if err := upsertKVTx(tx, kvListsKey, next); err != nil {
+		_ = tx.Rollback()
+		return err
 	}
 
-	return s.saveLocked()
+	// Instant exact invalidation (full cache reset for regex patterns).
+	switch kind {
+	case "pattern":
+		_, err = tx.Exec(`DELETE FROM verdict_cache`)
+	case "artist":
+		_, err = tx.Exec(`DELETE FROM verdict_cache WHERE cache_key = ? OR artist_key = ?`, norm, norm)
+	case "channel_id":
+		_, err = tx.Exec(`DELETE FROM verdict_cache WHERE cache_key = ? OR channel_key = ?`, norm, norm)
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	s.lists = next
+	return nil
 }
 
 func matchListItem(kind, existing, normTarget string) bool {
@@ -234,14 +596,25 @@ func matchListItem(kind, existing, normTarget string) bool {
 }
 
 func (s *Store) GetCached(key string) (CachedVerdict, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	cv, ok := s.state.Cache[key]
-	if !ok {
+	if key == "" {
 		return CachedVerdict{}, false
 	}
+	var cv CachedVerdict
+	var reasonsJSON string
+	var cachedAtNano int64
+	err := s.db.QueryRow(`
+SELECT verdict, action, matched_rule, reasons_json, artist_key, channel_key, cached_at_unix_nano
+FROM verdict_cache
+WHERE cache_key = ?`, key).Scan(&cv.Verdict, &cv.Action, &cv.MatchedRule, &reasonsJSON, &cv.ArtistKey, &cv.ChannelKey, &cachedAtNano)
+	if err != nil {
+		return CachedVerdict{}, false
+	}
+	cv.CachedAt = time.Unix(0, cachedAtNano).UTC()
 	if time.Since(cv.CachedAt) > s.cacheTTL {
 		return CachedVerdict{}, false
+	}
+	if reasonsJSON != "" && reasonsJSON != "[]" {
+		_ = json.Unmarshal([]byte(reasonsJSON), &cv.Reasons)
 	}
 	return cv, true
 }
@@ -250,30 +623,52 @@ func (s *Store) PutCached(key string, cv CachedVerdict) {
 	if key == "" {
 		return
 	}
-	cv.CachedAt = time.Now().UTC()
-	s.mu.Lock()
-	s.pruneExpiredCacheLocked()
-	s.state.Cache[key] = cv
-	if err := s.saveLocked(); err != nil {
-		slog.Warn("failed to persist verdict cache", "err", err)
-	}
-	s.mu.Unlock()
-}
+	now := time.Now().UTC()
+	cv.CachedAt = now
+	cutoff := now.Add(-s.cacheTTL).UnixNano()
+	reasonsJSON := encodeReasons(cv.Reasons)
 
-func (s *Store) pruneExpiredCacheLocked() {
-	now := time.Now()
-	for k, cv := range s.state.Cache {
-		if now.Sub(cv.CachedAt) > s.cacheTTL {
-			delete(s.state.Cache, k)
-		}
+	tx, err := s.db.Begin()
+	if err != nil {
+		slog.Warn("failed to begin verdict cache tx", "err", err)
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM verdict_cache WHERE cached_at_unix_nano < ?`, cutoff); err != nil {
+		_ = tx.Rollback()
+		slog.Warn("failed to prune expired verdict cache", "err", err)
+		return
+	}
+	if _, err := tx.Exec(`
+INSERT INTO verdict_cache
+	(cache_key, artist_key, channel_key, verdict, action, matched_rule, reasons_json, cached_at_unix_nano)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(cache_key) DO UPDATE SET
+	artist_key = excluded.artist_key,
+	channel_key = excluded.channel_key,
+	verdict = excluded.verdict,
+	action = excluded.action,
+	matched_rule = excluded.matched_rule,
+	reasons_json = excluded.reasons_json,
+	cached_at_unix_nano = excluded.cached_at_unix_nano`,
+		key, cv.ArtistKey, cv.ChannelKey, cv.Verdict, cv.Action, cv.MatchedRule, reasonsJSON, now.UnixNano()); err != nil {
+		_ = tx.Rollback()
+		slog.Warn("failed to persist verdict cache", "err", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		slog.Warn("failed to commit verdict cache", "err", err)
 	}
 }
 
 func (s *Store) CacheSize() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pruneExpiredCacheLocked()
-	return len(s.state.Cache)
+	cutoff := time.Now().UTC().Add(-s.cacheTTL).UnixNano()
+	_, _ = s.db.Exec(`DELETE FROM verdict_cache WHERE cached_at_unix_nano < ?`, cutoff)
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM verdict_cache`).Scan(&count); err != nil {
+		slog.Warn("failed to count verdict cache", "err", err)
+		return 0
+	}
+	return count
 }
 
 func (s *Store) AppendHistory(entry HistoryEntry) {
@@ -283,113 +678,84 @@ func (s *Store) AppendHistory(entry HistoryEntry) {
 	if entry.Timestamp.IsZero() {
 		entry.Timestamp = time.Now().UTC()
 	}
-	s.mu.Lock()
-	s.state.History = append([]HistoryEntry{entry}, s.state.History...)
-	if len(s.state.History) > s.maxHistoryEntries {
-		s.state.History = s.state.History[:s.maxHistoryEntries]
+	b, err := json.Marshal(entry)
+	if err != nil {
+		slog.Warn("failed to marshal history entry", "err", err)
+		return
 	}
-	if err := s.saveLocked(); err != nil {
-		slog.Warn("failed to persist history", "err", err)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		slog.Warn("failed to begin history tx", "err", err)
+		return
 	}
-	s.mu.Unlock()
+	if _, err := tx.Exec(`INSERT INTO history (ts_unix_nano, entry_json) VALUES (?, ?)`, entry.Timestamp.UTC().UnixNano(), string(b)); err != nil {
+		_ = tx.Rollback()
+		slog.Warn("failed to insert history entry", "err", err)
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)`, s.maxHistoryEntries); err != nil {
+		_ = tx.Rollback()
+		slog.Warn("failed to trim history", "err", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		slog.Warn("failed to commit history tx", "err", err)
+	}
 }
 
 func (s *Store) History(limit int) []HistoryEntry {
 	if !s.keepHistory {
 		return []HistoryEntry{}
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	n := len(s.state.History)
-	if limit > 0 && limit < n {
-		n = limit
+	q := `SELECT entry_json FROM history ORDER BY id DESC`
+	var rows *sql.Rows
+	var err error
+	if limit > 0 {
+		rows, err = s.db.Query(q+` LIMIT ?`, limit)
+	} else {
+		rows, err = s.db.Query(q)
 	}
-	out := make([]HistoryEntry, n)
-	copy(out, s.state.History[:n])
+	if err != nil {
+		slog.Warn("failed to query history", "err", err)
+		return []HistoryEntry{}
+	}
+	defer rows.Close()
+
+	out := []HistoryEntry{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			continue
+		}
+		var entry HistoryEntry
+		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+			continue
+		}
+		out = append(out, entry)
+	}
 	return out
 }
 
 func (s *Store) ClearHistory() error {
-	s.mu.Lock()
-	s.state.History = []HistoryEntry{}
-	err := s.saveLocked()
-	s.mu.Unlock()
+	_, err := s.db.Exec(`DELETE FROM history`)
 	return err
 }
 
-func (s *Store) FeedSnapshot() *feeds.Snapshot {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.state.FeedSnapshot == nil {
-		return nil
+func encodeReasons(reasons []string) string {
+	if len(reasons) == 0 {
+		return "[]"
 	}
-	cloned := cloneFeedSnapshot(*s.state.FeedSnapshot)
-	return &cloned
-}
-
-func (s *Store) SaveFeedSnapshot(snap feeds.Snapshot) error {
-	s.mu.Lock()
-	cloned := cloneFeedSnapshot(snap)
-	s.state.FeedSnapshot = &cloned
-	err := s.saveLocked()
-	s.mu.Unlock()
-	return err
-}
-
-func cloneFeedSnapshot(snap feeds.Snapshot) feeds.Snapshot {
-	byA := make(map[string]feeds.Entry, len(snap.ByArtist))
-	for k, v := range snap.ByArtist {
-		v.Signals = append([]string(nil), v.Signals...)
-		byA[k] = v
-	}
-	byC := make(map[string]feeds.Entry, len(snap.ByChannel))
-	for k, v := range snap.ByChannel {
-		v.Signals = append([]string(nil), v.Signals...)
-		byC[k] = v
-	}
-	statuses := make([]feeds.FeedStatus, len(snap.Statuses))
-	copy(statuses, snap.Statuses)
-	return feeds.Snapshot{
-		ByArtist:  byA,
-		ByChannel: byC,
-		Statuses:  statuses,
-		UpdatedAt: snap.UpdatedAt,
-	}
-}
-
-func (s *Store) saveLocked() error {
-	data, err := json.MarshalIndent(s.state, "", "  ")
+	b, err := json.Marshal(reasons)
 	if err != nil {
-		return err
+		return "[]"
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".state-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, s.path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return string(b)
+}
+
+func clonePolicy(p config.PolicyConfig) config.PolicyConfig {
+	p.DisclosurePatterns = append([]string(nil), p.DisclosurePatterns...)
+	return p
 }
 
 func cloneLists(in config.ListsConfig) config.ListsConfig {

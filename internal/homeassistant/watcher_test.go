@@ -112,6 +112,7 @@ func TestWatcherAuthAndSkipsAITrack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	idx := feeds.NewIndex(nil, nil)
 	idx.ReplaceFeed("test", []feeds.Entry{{Name: "Prompted Slop", Score: 10}}, time.Now().UTC())
 	eng := engine.New(st, idx, nil, nil, nil)

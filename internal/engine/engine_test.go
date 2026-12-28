@@ -45,6 +45,7 @@ func newTestEngine(t *testing.T, mb MusicBrainzLookup, yt YTMusicLookup, wh Webh
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	idx := feeds.NewIndex(nil, nil)
 	return New(st, idx, mb, yt, wh), st, idx
 }

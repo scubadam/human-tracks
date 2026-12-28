@@ -96,7 +96,7 @@ func (w *Watcher) runSession(ctx context.Context) error {
 		return err
 	}
 	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
-		HTTPHeader: http.Header{"User-Agent": {"HumanTracks/0.1.0"}},
+		HTTPHeader: http.Header{"User-Agent": {"HumanTracks/0.2.0"}},
 	})
 	if err != nil {
 		return fmt.Errorf("dial HA websocket: %w", err)

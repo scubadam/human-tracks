@@ -214,9 +214,6 @@ func (s *Server) handleFeedSync(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	syncErr := s.feeds.SyncAll(ctx)
-	if err := s.store.SaveFeedSnapshot(s.feeds.ExportSnapshot()); err != nil {
-		slog.Warn("failed to save feed snapshot", "err", err)
-	}
 	artists, channels := s.feeds.Totals()
 	resp := map[string]any{
 		"feed_artists":  artists,

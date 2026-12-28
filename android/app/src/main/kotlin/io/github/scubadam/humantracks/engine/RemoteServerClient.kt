@@ -65,7 +65,7 @@ class RemoteServerClient(
             val builder = Request.Builder()
                 .url("$base/api/v1/check")
                 .post(bodyJson.toRequestBody(jsonMediaType))
-                .header("User-Agent", "HumanTracks-Android/0.1.0")
+                .header("User-Agent", "HumanTracks-Android/0.2.0")
             if (apiToken.isNotBlank()) {
                 builder.header("Authorization", "Bearer ${apiToken.trim()}")
             }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -47,8 +48,10 @@ func main() {
 	}
 
 	feedIdx := feeds.NewIndex(cfg.Feeds, nil)
-	if snap := st.FeedSnapshot(); snap != nil {
-		feedIdx.LoadSnapshot(*snap)
+	if err := feedIdx.AttachDB(st.DB()); err != nil {
+		logger.Error("failed to attach sqlite store to feed index", "err", err)
+		_ = st.Close()
+		os.Exit(1)
 	}
 
 	var mbClient engine.MusicBrainzLookup
@@ -83,8 +86,12 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	var wg sync.WaitGroup
+
 	// Initial async community feed sync + hourly check honoring per-feed SyncIntervalHours.
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		syncOnce := func(dueOnly bool) {
 			sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			defer cancel()
@@ -97,13 +104,10 @@ func main() {
 			if err != nil {
 				logger.Warn("feed sync completed with warnings", "err", err)
 			}
-			if saveErr := st.SaveFeedSnapshot(feedIdx.ExportSnapshot()); saveErr != nil {
-				logger.Warn("failed to persist feed snapshot", "err", saveErr)
-			}
 			a, c := feedIdx.Totals()
 			logger.Info("community feeds ready", "artists", a, "channels", c)
 		}
-		syncOnce(false)
+		syncOnce(true)
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 		for {
@@ -116,8 +120,16 @@ func main() {
 		}
 	}()
 
-	go castWatcher.Start(ctx)
-	go haWatcher.Start(ctx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		castWatcher.Start(ctx)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		haWatcher.Start(ctx)
+	}()
 
 	srv := server.New(cfg.APIToken, st, feedIdx, eng, castWatcher, haWatcher, web.StaticFS())
 	httpSrv := &http.Server{
@@ -141,5 +153,9 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	wg.Wait()
+	if err := st.Close(); err != nil {
+		logger.Warn("failed to close sqlite store", "err", err)
+	}
 	logger.Info("human-tracks stopped")
 }
