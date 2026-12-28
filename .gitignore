@@ -28,6 +28,7 @@ android/.idea/
 *.aab
 *.keystore
 *.jks
+*.p12
 !android/gradle/wrapper/gradle-wrapper.jar
 
 # OS / Editor
