@@ -102,4 +102,59 @@ class VerdictEngineTest {
         clock += 61_000L
         assertTrue(guard.allowSkip("ytm", "a3:t3", dedupSeconds = 15, maxConsecutive = 2, cooldownSeconds = 60).first)
     }
+
+    @Test
+    fun musicBrainzSecondaryLookupAndAllowFeedAndToggle() = runTest {
+        assertTrue(MusicBrainzClient.isTrustedHumanHost("https://artist.bandcamp.com/album/demo"))
+        assertTrue(MusicBrainzClient.isTrustedHumanHost("https://en.wikipedia.org/wiki/Example_Band"))
+        assertFalse(MusicBrainzClient.isTrustedHumanHost("https://notbandcamp.com/fake"))
+        assertFalse(MusicBrainzClient.isTrustedHumanHost("ftp://bandcamp.com/nope"))
+
+        val server = MockWebServer()
+        // 1) Artist search returns match with no life-span begin
+        server.enqueue(MockResponse().setBody("""{"artists":[{"id":"mbid-99","name":"Indie Duo","score":100}]}"""))
+        // 2) release-group lookup returns 2024 release (still >= 2023)
+        server.enqueue(MockResponse().setBody("""{"release-groups":[{"first-release-date":"2024-03-01"}]}"""))
+        // 3) url-rels lookup proves human Bandcamp profile
+        server.enqueue(
+            MockResponse().setBody(
+                """{"relations":[{"url":{"resource":"https://indieduo.bandcamp.com"}}]}"""
+            )
+        )
+        server.start()
+        try {
+            val mb = MusicBrainzClient(baseUrl = server.url("/").toString(), minGapMs = 0L)
+            val blockFeed = FeedIndex.fromEntries(listOf(FeedEntry("ai-feed", name = "Verified Human", score = 10)))
+            val allowFeed = FeedIndex.fromEntries(listOf(FeedEntry("human-list", name = "Verified Human", score = 10)))
+            val engine = VerdictEngine(
+                feedProvider = { blockFeed },
+                musicBrainz = mb,
+                allowFeedProvider = { allowFeed }
+            )
+
+            // Community verified-human allowlist feed overrides AI blocklist feed.
+            val allowHit = engine.evaluate(TrackInput(artist = "Verified Human"), PolicyConfig())
+            assertEquals("ALLOW", allowHit.verdict)
+            assertEquals("community_allowlist_feed", allowHit.matchedRule)
+
+            // Strict mode allows artist verified via MusicBrainz trusted Bandcamp link.
+            val mbVerified = engine.evaluate(TrackInput(artist = "Indie Duo"), PolicyConfig(mode = DetectionMode.STRICT))
+            assertEquals("ALLOW", mbVerified.verdict)
+            assertEquals("verified_human_footprint", mbVerified.matchedRule)
+            assertTrue(mbVerified.reasons.first().contains("trusted human music profile"))
+
+            // With musicBrainzEnabled=false, strict mode skips without making a MusicBrainz call.
+            val reqCountBefore = server.requestCount
+            engine.invalidateCache()
+            val mbDisabled = engine.evaluate(
+                TrackInput(artist = "No Lookup Band"),
+                PolicyConfig(mode = DetectionMode.STRICT, musicBrainzEnabled = false)
+            )
+            assertEquals("SKIP", mbDisabled.verdict)
+            assertEquals("strict_unverified_artist", mbDisabled.matchedRule)
+            assertEquals(reqCountBefore, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

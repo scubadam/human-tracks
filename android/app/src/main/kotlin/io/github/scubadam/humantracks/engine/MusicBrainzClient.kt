@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
@@ -21,7 +22,8 @@ import java.util.concurrent.TimeUnit
 data class HumanEvidence(
     val found: Boolean = false,
     val mbid: String = "",
-    val earliestYear: Int = 0
+    val earliestYear: Int = 0,
+    val hasHumanLinks: Boolean = false
 )
 
 interface MusicBrainzLookup {
@@ -45,6 +47,62 @@ class MusicBrainzClient(
         val trimmed = artist.trim()
         if (trimmed.isEmpty()) return@withContext HumanEvidence()
 
+        val escaped = trimmed.replace("\\", "\\\\").replace("\"", "\\\"")
+        val encoded = URLEncoder.encode("artist:\"$escaped\"", StandardCharsets.UTF_8.name())
+        val root = fetchJsonObject("/ws/2/artist/?query=$encoded&fmt=json&limit=5")
+            ?: return@withContext null
+        val artists = root["artists"] as? JsonArray ?: return@withContext HumanEvidence()
+        val target = trimmed.lowercase()
+        var bestMbid = ""
+        var earliest = 0
+        for (item in artists) {
+            val obj = item as? JsonObject ?: continue
+            val score = obj["score"]?.jsonPrimitive?.intOrNull ?: 0
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            if (score < 95 || name.lowercase() != target) continue
+            val mbid = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val begin = obj["life-span"]?.jsonObject?.get("begin")?.jsonPrimitive?.contentOrNull.orEmpty()
+            val year = begin.take(4).toIntOrNull()?.takeIf { it in 1900..2100 } ?: 0
+            if (bestMbid.isEmpty() || (year > 0 && (earliest == 0 || year < earliest))) {
+                bestMbid = mbid
+                earliest = year
+            }
+        }
+        if (bestMbid.isEmpty()) return@withContext HumanEvidence()
+
+        var hasHumanLinks = false
+        // Best-effort secondary checks only when life-span.begin doesn't already prove pre-2023 history.
+        if (earliest == 0 || earliest >= 2023) {
+            val encodedMbid = URLEncoder.encode(bestMbid, StandardCharsets.UTF_8.name())
+            val rgRoot = fetchJsonObject("/ws/2/release-group?artist=$encodedMbid&fmt=json&limit=25")
+            val groups = rgRoot?.get("release-groups") as? JsonArray
+            if (groups != null) {
+                for (g in groups) {
+                    val date = (g as? JsonObject)?.get("first-release-date")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    val y = date.take(4).toIntOrNull()?.takeIf { it in 1900..2100 } ?: 0
+                    if (y > 0 && (earliest == 0 || y < earliest)) {
+                        earliest = y
+                    }
+                }
+            }
+
+            val detail = fetchJsonObject("/ws/2/artist/$encodedMbid?inc=url-rels&fmt=json")
+            val relations = detail?.get("relations") as? JsonArray
+            if (relations != null) {
+                for (rel in relations) {
+                    val resource = (rel as? JsonObject)?.get("url")?.jsonObject?.get("resource")?.jsonPrimitive?.contentOrNull.orEmpty()
+                    if (isTrustedHumanHost(resource)) {
+                        hasHumanLinks = true
+                        break
+                    }
+                }
+            }
+        }
+
+        HumanEvidence(found = true, mbid = bestMbid, earliestYear = earliest, hasHumanLinks = hasHumanLinks)
+    }
+
+    private suspend fun fetchJsonObject(path: String): JsonObject? {
         rateMutex.withLock {
             if (minGapMs > 0L) {
                 val wait = (lastRequestAtMs + minGapMs) - System.currentTimeMillis()
@@ -53,46 +111,43 @@ class MusicBrainzClient(
             lastRequestAtMs = System.currentTimeMillis()
         }
 
-        val escaped = trimmed.replace("\\", "\\\\").replace("\"", "\\\"")
-        val encoded = URLEncoder.encode("artist:\"$escaped\"", StandardCharsets.UTF_8.name())
         val req = Request.Builder()
-            .url("${baseUrl.trimEnd('/')}/ws/2/artist/?query=$encoded&fmt=json&limit=5")
+            .url("${baseUrl.trimEnd('/')}$path")
             .header("User-Agent", "HumanTracks-Android/0.1.0 (+https://github.com/scubadam/human-tracks)")
             .header("Accept", "application/json")
             .build()
 
-        runCatching {
+        return runCatching {
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@withContext null
-                val source = resp.body?.source() ?: return@withContext null
+                if (!resp.isSuccessful) return@use null
+                val source = resp.body.source()
                 source.request(MAX_BODY_BYTES + 1)
-                if (source.buffer.size > MAX_BODY_BYTES) return@withContext null
-                val body = source.buffer.readUtf8()
-                val root = json.parseToJsonElement(body).jsonObject
-                val artists = root["artists"] as? JsonArray ?: return@withContext HumanEvidence()
-                val target = trimmed.lowercase()
-                var bestMbid = ""
-                var earliest = 0
-                for (item in artists) {
-                    val obj = item as? JsonObject ?: continue
-                    val score = obj["score"]?.jsonPrimitive?.intOrNull ?: 0
-                    val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                    if (score < 95 || name.lowercase() != target) continue
-                    val mbid = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val begin = obj["life-span"]?.jsonObject?.get("begin")?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val year = begin.take(4).toIntOrNull()?.takeIf { it in 1900..2100 } ?: 0
-                    if (bestMbid.isEmpty() || (year > 0 && (earliest == 0 || year < earliest))) {
-                        bestMbid = mbid
-                        earliest = year
-                    }
-                }
-                if (bestMbid.isEmpty()) HumanEvidence()
-                else HumanEvidence(found = true, mbid = bestMbid, earliestYear = earliest)
+                if (source.buffer.size > MAX_BODY_BYTES) return@use null
+                json.parseToJsonElement(source.buffer.readUtf8()).jsonObject
             }
         }.getOrNull()
     }
 
     companion object {
         private const val MAX_BODY_BYTES = 2L * 1024L * 1024L
+        private val TRUSTED_HUMAN_DOMAINS = listOf(
+            "bandcamp.com",
+            "discogs.com",
+            "setlist.fm",
+            "wikidata.org",
+            "wikipedia.org"
+        )
+
+        internal fun isTrustedHumanHost(rawURL: String): Boolean {
+            val trimmed = rawURL.trim()
+            if (trimmed.isEmpty()) return false
+            val uri = runCatching { URI(trimmed) }.getOrNull() ?: return false
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            val host = uri.host?.lowercase()?.trimEnd('.') ?: return false
+            return TRUSTED_HUMAN_DOMAINS.any { domain ->
+                host == domain || host.endsWith(".$domain")
+            }
+        }
     }
 }
