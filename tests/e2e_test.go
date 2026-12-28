@@ -213,8 +213,21 @@ func TestEndToEndFeedsCastHAAndAPIOverride(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	go castWatcher.Start(ctx)
-	go haWatcher.Start(ctx)
+	castDone := make(chan struct{})
+	go func() {
+		defer close(castDone)
+		castWatcher.Start(ctx)
+	}()
+	haDone := make(chan struct{})
+	go func() {
+		defer close(haDone)
+		haWatcher.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-castDone
+		<-haDone
+	}()
 
 	// Assert Cast speaker skipped AI track and preserved homonym.
 	select {
