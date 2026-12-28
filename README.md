@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/logo.svg" width="280" alt="human-tracks — Real Artists, Zero AI Slop">
+</p>
+
 # human-tracks
 
 Open-source, local-first AI music filter and auto-skipper for **Android Auto**, **YouTube Music**, **Google Home / Nest Cast speakers**, and **Home Assistant**.
@@ -162,7 +166,8 @@ docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev
 
 ## Privacy & Security
 
-- No analytics, tracking, crash reporting, or remote backend operated by this project.
+- **No analytics, tracking, crash reporting, or remote backend operated by this project.**
+- Brand assets (SVG + PNG) are generated deterministically via [`scripts/generate-brand-assets.py`](scripts/generate-brand-assets.py): `docs/images/logo.{svg,png}`, `docs/images/icon.svg`, `docs/images/social_preview.{svg,png}` (`1280x640` GitHub social preview), and `web/static/icons/*`.
 - Track verdicts and history stay strictly inside your local `data/state.json` (server) or app-private storage (Android), with one-click clearing and a `keep_history: false` option.
 - Android `usesCleartextTraffic="true"` is enabled solely so users can connect to a local LAN server over plain HTTP; use a TLS reverse proxy if exposing the server outside your home network.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
