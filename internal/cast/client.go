@@ -122,16 +122,23 @@ func (c *Client) Run(ctx context.Context) error {
 	pollDone := make(chan struct{})
 	defer close(pollDone)
 	go func() {
-		ticker := time.NewTicker(c.pollInterval)
-		defer ticker.Stop()
+		hbInterval := 5 * time.Second
+		if c.pollInterval < hbInterval {
+			hbInterval = c.pollInterval
+		}
+		hbTicker := time.NewTicker(hbInterval)
+		defer hbTicker.Stop()
+		mediaTicker := time.NewTicker(c.pollInterval)
+		defer mediaTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-pollDone:
 				return
-			case <-ticker.C:
+			case <-hbTicker.C:
 				_ = c.sendJSON("receiver-0", NamespaceHeartbeat, map[string]any{"type": "PING"})
+			case <-mediaTicker.C:
 				c.stateMu.Lock()
 				tid := c.transportID
 				c.stateMu.Unlock()
@@ -350,10 +357,16 @@ func appAllowed(appName string, allowList []string) bool {
 		return true
 	}
 	name := strings.ToLower(strings.TrimSpace(appName))
+	hasAllow := false
 	for _, a := range allowList {
-		if strings.ToLower(strings.TrimSpace(a)) == name {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a == "" {
+			continue
+		}
+		hasAllow = true
+		if a == name || strings.Contains(name, a) {
 			return true
 		}
 	}
-	return false
+	return !hasAllow
 }

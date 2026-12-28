@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -26,7 +27,9 @@ func (d DiscoveredDevice) Addr() string {
 	return net.JoinHostPort(d.Host, fmt.Sprintf("%d", d.Port))
 }
 
-// DiscoverMDNS sends a multicast PTR query for _googlecast._tcp.local. and collects responses.
+// DiscoverMDNS sends multicast PTR queries for _googlecast._tcp.local. and collects responses.
+// It transmits both a QU (unicast-reply) query from an ephemeral socket and, on Linux, a QM
+// (multicast-reply) query on a shared :5353 socket so cross-VLAN mDNS reflectors are discovered.
 func DiscoverMDNS(ctx context.Context, timeout time.Duration) ([]DiscoveredDevice, error) {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
@@ -41,28 +44,71 @@ func DiscoverMDNS(ctx context.Context, timeout time.Duration) ([]DiscoveredDevic
 	}
 	defer conn.Close()
 
-	query := BuildPTRQuery(castServiceName)
-	if _, err := conn.WriteToUDP(query, raddr); err != nil {
-		return nil, err
+	conns := []*net.UDPConn{conn}
+	_, _ = conn.WriteToUDP(BuildPTRQuery(castServiceName), raddr)
+
+	if mconn, merr := openSharedMDNSConn(raddr, BuildPTRQueryQM(castServiceName)); merr == nil && mconn != nil {
+		defer mconn.Close()
+		conns = append(conns, mconn)
 	}
 
 	deadline := time.Now().Add(timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	_ = conn.SetReadDeadline(deadline)
+
+	stopCancels := make([]func() bool, 0, len(conns))
+	for _, c := range conns {
+		_ = c.SetReadDeadline(deadline)
+		cc := c
+		stopCancels = append(stopCancels, context.AfterFunc(ctx, func() {
+			_ = cc.Close()
+		}))
+	}
+	defer func() {
+		for _, stop := range stopCancels {
+			stop()
+		}
+	}()
+
+	type rawPacket struct {
+		data       []byte
+		fallbackIP string
+	}
+	pkts := make(chan rawPacket, 64)
+	var wg sync.WaitGroup
+	for _, c := range conns {
+		wg.Add(1)
+		go func(uc *net.UDPConn) {
+			defer wg.Done()
+			buf := make([]byte, 8192)
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				n, src, err := uc.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				select {
+				case pkts <- rawPacket{data: cp, fallbackIP: src.IP.String()}:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}(c)
+	}
+
+	go func() {
+		wg.Wait()
+		close(pkts)
+	}()
 
 	byKey := make(map[string]DiscoveredDevice)
-	buf := make([]byte, 4096)
-	for {
-		if ctx.Err() != nil {
-			break
-		}
-		n, src, err := conn.ReadFromUDP(buf)
-		if err != nil {
-			break
-		}
-		devices := ParseMDNSResponse(buf[:n], src.IP.String())
+	for rp := range pkts {
+		devices := ParseMDNSResponse(rp.data, rp.fallbackIP)
 		for _, dev := range devices {
 			key := dev.ID
 			if key == "" {
@@ -79,8 +125,17 @@ func DiscoverMDNS(ctx context.Context, timeout time.Duration) ([]DiscoveredDevic
 	return out, nil
 }
 
-// BuildPTRQuery encodes a standard DNS PTR query for serviceName.
+// BuildPTRQuery encodes a DNS PTR query with RFC 6762 QU bit (unicast reply) set.
 func BuildPTRQuery(serviceName string) []byte {
+	return buildPTRQueryWithClass(serviceName, 0x8001)
+}
+
+// BuildPTRQueryQM encodes a standard DNS PTR query requesting multicast (QM) replies.
+func BuildPTRQueryQM(serviceName string) []byte {
+	return buildPTRQueryWithClass(serviceName, 0x0001)
+}
+
+func buildPTRQueryWithClass(serviceName string, qclass uint16) []byte {
 	pkt := make([]byte, 12)
 	// Flags = 0 (standard query), QDCOUNT = 1
 	binary.BigEndian.PutUint16(pkt[4:6], 1)
@@ -94,13 +149,13 @@ func BuildPTRQuery(serviceName string) []byte {
 	pkt = append(pkt, 0x00) // root terminator
 	var tail [4]byte
 	binary.BigEndian.PutUint16(tail[0:2], 12)     // QTYPE PTR
-	binary.BigEndian.PutUint16(tail[2:4], 0x8001) // QCLASS IN + RFC 6762 QU bit (unicast reply)
+	binary.BigEndian.PutUint16(tail[2:4], qclass) // QCLASS IN (+ optional QU bit)
 	return append(pkt, tail[:]...)
 }
 
 // ParseMDNSResponse parses DNS PTR/SRV/A/TXT records from a Cast mDNS reply.
 func ParseMDNSResponse(pkt []byte, fallbackIP string) []DiscoveredDevice {
-	if len(pkt) < 12 {
+	if len(pkt) < 12 || pkt[2]&0x80 == 0 {
 		return nil
 	}
 	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
@@ -183,8 +238,11 @@ func ParseMDNSResponse(pkt []byte, fallbackIP string) []DiscoveredDevice {
 	}
 
 	if len(instances) == 0 {
+		suffix := "." + castServiceName
 		for inst := range srvs {
-			instances = append(instances, inst)
+			if strings.HasSuffix(inst, suffix) {
+				instances = append(instances, inst)
+			}
 		}
 	}
 

@@ -8,6 +8,8 @@ icon: https://raw.githubusercontent.com/scubadam/human-tracks/main/web/static/ic
 home: https://github.com/scubadam/human-tracks
 sources:
   - https://github.com/scubadam/human-tracks
+annotations:
+  org.opencontainers.image.source: https://github.com/scubadam/human-tracks
 keywords:
   - music
   - youtube-music

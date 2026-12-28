@@ -25,8 +25,13 @@ data:
     cast:
       enabled: {{ .Values.config.cast.enabled }}
       mdns_enabled: {{ .Values.config.cast.mdns_enabled }}
+      poll_interval_seconds: {{ .Values.config.cast.poll_interval_seconds }}
       static_devices:
         {{- toYaml .Values.config.cast.static_devices | nindent 8 }}
+      include_devices:
+        {{- toYaml .Values.config.cast.include_devices | nindent 8 }}
+      exclude_devices:
+        {{- toYaml .Values.config.cast.exclude_devices | nindent 8 }}
     home_assistant:
       enabled: {{ .Values.config.home_assistant.enabled }}
       url: {{ .Values.config.home_assistant.url | quote }}
