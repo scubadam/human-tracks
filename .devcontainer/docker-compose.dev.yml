@@ -11,9 +11,9 @@ services:
       - "--ha-addr=:8123"
       - "--ha-token=mock-ha-session"
     ports:
-      - "8081:8081"
-      - "8009:8009"
-      - "8123:8123"
+      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:8009:8009"
+      - "127.0.0.1:8123:8123"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8081/healthz"]
       interval: 2s

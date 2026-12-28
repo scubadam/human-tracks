@@ -607,7 +607,9 @@ func newHTTPHandler(st *mockState) http.Handler {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 			return
 		}
-		st.broadcastHA(r.Context(), req)
+		wsCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		st.broadcastHA(wsCtx, req)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "broadcasted"})
 	})
 	mux.HandleFunc("GET /mock/ha/skips", func(w http.ResponseWriter, _ *http.Request) {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,7 +29,11 @@ func main() {
 	cfgPath := flag.String("config", "", "optional path to YAML configuration file")
 	flag.Parse()
 
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logLevel := slog.LevelInfo
+	if strings.EqualFold(os.Getenv("HUMAN_TRACKS_LOG_LEVEL"), "debug") {
+		logLevel = slog.LevelDebug
+	}
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: logLevel}))
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		logger.Error("failed to load configuration", "err", err)
@@ -78,27 +83,35 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Initial async community feed sync + daily refresh.
+	// Initial async community feed sync + hourly check honoring per-feed SyncIntervalHours.
 	go func() {
-		syncOnce := func() {
+		syncOnce := func(dueOnly bool) {
 			sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			defer cancel()
-			if err := feedIdx.SyncAll(sctx); err != nil {
+			var err error
+			if dueOnly {
+				err = feedIdx.SyncDue(sctx)
+			} else {
+				err = feedIdx.SyncAll(sctx)
+			}
+			if err != nil {
 				logger.Warn("feed sync completed with warnings", "err", err)
 			}
-			_ = st.SaveFeedSnapshot(feedIdx.ExportSnapshot())
+			if saveErr := st.SaveFeedSnapshot(feedIdx.ExportSnapshot()); saveErr != nil {
+				logger.Warn("failed to persist feed snapshot", "err", saveErr)
+			}
 			a, c := feedIdx.Totals()
 			logger.Info("community feeds ready", "artists", a, "channels", c)
 		}
-		syncOnce()
-		ticker := time.NewTicker(24 * time.Hour)
+		syncOnce(false)
+		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				syncOnce()
+				syncOnce(true)
 			}
 		}
 	}()
@@ -111,6 +124,9 @@ func main() {
 		Addr:              cfg.Listen,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {

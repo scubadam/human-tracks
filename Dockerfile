@@ -26,6 +26,7 @@ LABEL org.opencontainers.image.title="human-tracks" \
 WORKDIR /
 COPY --from=builder /human-tracks /human-tracks
 
+ENV HUMAN_TRACKS_LISTEN=:8080
 EXPOSE 8080
 VOLUME ["/data"]
 

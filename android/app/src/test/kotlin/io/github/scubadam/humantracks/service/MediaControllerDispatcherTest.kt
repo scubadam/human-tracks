@@ -69,4 +69,14 @@ class MediaControllerDispatcherTest {
         assertEquals(listOf("ACTION_DISLIKE"), noAdvance.invokedCustomActions)
         assertEquals(1, noAdvance.skipCalls)
     }
+
+    @Test
+    fun findDislikeActionIgnoresUndislikeAndRemoveDislike() {
+        val actions = listOf(
+            CustomMediaAction("ACTION_UNDISLIKE", "Remove dislike"),
+            CustomMediaAction("CUSTOM_DISLIKE", "Thumbs down")
+        )
+        val picked = MediaControllerDispatcher.findDislikeAction(actions)
+        assertEquals("CUSTOM_DISLIKE", picked?.action)
+    }
 }

@@ -18,12 +18,13 @@ import (
 
 const senderID = "sender-human-tracks"
 
-type TrackEventHandler func(ctx context.Context, device DiscoveredDevice, appName string, track engine.TrackInput) bool
+type TrackEventHandler func(ctx context.Context, device DiscoveredDevice, appName string, track engine.TrackInput, skip func() error)
 
 type Client struct {
 	device       DiscoveredDevice
 	onlyApps     []string
 	onTrack      TrackEventHandler
+	onConnected  func(bool)
 	pollInterval time.Duration
 	logger       *slog.Logger
 
@@ -31,6 +32,7 @@ type Client struct {
 
 	writeMu         sync.Mutex
 	conn            net.Conn
+	stateMu         sync.Mutex
 	transportID     string
 	activeApp       string
 	lastTrackKey    string
@@ -54,8 +56,24 @@ func NewClient(device DiscoveredDevice, onlyApps []string, pollInterval time.Dur
 	}
 }
 
+func (c *Client) SetOnConnected(fn func(bool)) {
+	c.onConnected = fn
+}
+
+func (c *Client) resetSessionState() {
+	c.stateMu.Lock()
+	c.transportID = ""
+	c.activeApp = ""
+	c.lastTrackKey = ""
+	c.mediaSessionID = 0
+	c.hasMediaSession = false
+	c.stateMu.Unlock()
+}
+
 // Run connects to the Cast device via TLS CastV2 and monitors playback until ctx is cancelled.
 func (c *Client) Run(ctx context.Context) error {
+	c.resetSessionState()
+
 	dialer := &tls.Dialer{
 		NetDialer: &net.Dialer{Timeout: 8 * time.Second},
 		Config: &tls.Config{
@@ -73,18 +91,23 @@ func (c *Client) Run(ctx context.Context) error {
 	c.writeMu.Lock()
 	c.conn = conn
 	c.writeMu.Unlock()
+	if c.onConnected != nil {
+		c.onConnected(true)
+	}
 	defer func() {
+		if c.onConnected != nil {
+			c.onConnected(false)
+		}
 		_ = conn.Close()
 		c.writeMu.Lock()
 		c.conn = nil
 		c.writeMu.Unlock()
 	}()
 
-	// Stop blocked ReadFrame cleanly when context is cancelled.
-	go func() {
-		<-ctx.Done()
+	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
-	}()
+	})
+	defer stopCancel()
 
 	if err := c.sendJSON("receiver-0", NamespaceConnection, map[string]any{"type": "CONNECT"}); err != nil {
 		return err
@@ -109,8 +132,11 @@ func (c *Client) Run(ctx context.Context) error {
 				return
 			case <-ticker.C:
 				_ = c.sendJSON("receiver-0", NamespaceHeartbeat, map[string]any{"type": "PING"})
-				if c.transportID != "" {
-					_ = c.sendJSON(c.transportID, NamespaceMedia, map[string]any{
+				c.stateMu.Lock()
+				tid := c.transportID
+				c.stateMu.Unlock()
+				if tid != "" {
+					_ = c.sendJSON(tid, NamespaceMedia, map[string]any{
 						"type":      "GET_STATUS",
 						"requestId": c.reqID.Add(1),
 					})
@@ -119,7 +145,9 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 	}()
 
+	readTimeout := c.pollInterval*3 + 15*time.Second
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 		msg, err := ReadFrame(conn)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -163,24 +191,33 @@ func (c *Client) handleReceiverStatus(payload string) {
 		return
 	}
 	if len(rs.Status.Applications) == 0 {
-		c.transportID = ""
-		c.activeApp = ""
-		c.hasMediaSession = false
-		c.lastTrackKey = ""
+		c.resetSessionState()
 		return
 	}
 	app := rs.Status.Applications[0]
-	c.activeApp = app.DisplayName
 	if !appAllowed(app.DisplayName, c.onlyApps) {
+		c.stateMu.Lock()
+		c.activeApp = app.DisplayName
 		c.transportID = ""
 		c.hasMediaSession = false
+		c.lastTrackKey = ""
+		c.stateMu.Unlock()
 		return
 	}
-	if app.TransportID != "" && app.TransportID != c.transportID {
+
+	c.stateMu.Lock()
+	c.activeApp = app.DisplayName
+	attach := app.TransportID != "" && app.TransportID != c.transportID
+	if attach {
 		c.transportID = app.TransportID
 		c.lastTrackKey = ""
-		_ = c.sendJSON(app.TransportID, NamespaceConnection, map[string]any{"type": "CONNECT"})
-		_ = c.sendJSON(app.TransportID, NamespaceMedia, map[string]any{
+	}
+	tid := app.TransportID
+	c.stateMu.Unlock()
+
+	if attach {
+		_ = c.sendJSON(tid, NamespaceConnection, map[string]any{"type": "CONNECT"})
+		_ = c.sendJSON(tid, NamespaceMedia, map[string]any{
 			"type":      "GET_STATUS",
 			"requestId": c.reqID.Add(1),
 		})
@@ -207,12 +244,21 @@ func (c *Client) handleMediaStatus(ctx context.Context, payload string) {
 		return
 	}
 	if len(ms.Status) == 0 {
+		c.stateMu.Lock()
 		c.hasMediaSession = false
+		c.lastTrackKey = ""
+		c.stateMu.Unlock()
 		return
 	}
 	st := ms.Status[0]
-	c.mediaSessionID = st.MediaSessionID
-	c.hasMediaSession = true
+	if st.PlayerState == "IDLE" || st.PlayerState == "PAUSED" {
+		c.stateMu.Lock()
+		c.mediaSessionID = st.MediaSessionID
+		c.hasMediaSession = st.PlayerState != "IDLE"
+		c.lastTrackKey = ""
+		c.stateMu.Unlock()
+		return
+	}
 	if st.PlayerState != "PLAYING" && st.PlayerState != "BUFFERING" {
 		return
 	}
@@ -226,38 +272,55 @@ func (c *Client) handleMediaStatus(ctx context.Context, payload string) {
 		return
 	}
 	trackKey := normalize.ArtistKey(primary) + "::" + strings.ToLower(strings.TrimSpace(inferredTitle))
+
+	c.stateMu.Lock()
+	c.mediaSessionID = st.MediaSessionID
+	c.hasMediaSession = true
 	if trackKey == c.lastTrackKey {
+		c.stateMu.Unlock()
 		return
 	}
 	c.lastTrackKey = trackKey
+	appName := c.activeApp
+	c.stateMu.Unlock()
 
 	if c.onTrack == nil {
 		return
 	}
-	shouldSkip := c.onTrack(ctx, c.device, c.activeApp, engine.TrackInput{
+	skipFn := func() error {
+		// Abort if playback moved on to a different track while evaluating asynchronously.
+		c.stateMu.Lock()
+		currentKey := c.lastTrackKey
+		c.stateMu.Unlock()
+		if currentKey != trackKey {
+			return fmt.Errorf("track changed during evaluation")
+		}
+		return c.SkipNext()
+	}
+	c.onTrack(ctx, c.device, appName, engine.TrackInput{
 		Artist:     md.Artist,
 		Title:      md.Title,
 		Album:      md.AlbumName,
 		Subtitle:   md.Subtitle,
 		Source:     "cast",
 		DeviceName: c.device.FriendlyName,
-	})
-	if shouldSkip && c.transportID != "" && c.hasMediaSession {
-		if err := c.SkipNext(); err != nil {
-			c.logger.Warn("cast skip failed", "device", c.device.FriendlyName, "err", err)
-		}
-	}
+	}, skipFn)
 }
 
 // SkipNext dispatches CastV2 QUEUE_UPDATE jump:1 to advance to the next track.
 func (c *Client) SkipNext() error {
-	if c.transportID == "" || !c.hasMediaSession {
+	c.stateMu.Lock()
+	tid := c.transportID
+	sid := c.mediaSessionID
+	hasSession := c.hasMediaSession
+	c.stateMu.Unlock()
+	if tid == "" || !hasSession {
 		return fmt.Errorf("no active media session")
 	}
-	return c.sendJSON(c.transportID, NamespaceMedia, map[string]any{
+	return c.sendJSON(tid, NamespaceMedia, map[string]any{
 		"type":           "QUEUE_UPDATE",
 		"jump":           1,
-		"mediaSessionId": c.mediaSessionID,
+		"mediaSessionId": sid,
 		"requestId":      c.reqID.Add(1),
 	})
 }

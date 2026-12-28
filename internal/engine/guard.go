@@ -80,5 +80,15 @@ func (g *SkipGuard) AllowSkip(deviceID, trackKey string, dedupSeconds, maxConsec
 	st.lastTrackKey = trackKey
 	st.lastSkipAt = now
 	st.skipTimes = append(st.skipTimes, now)
+
+	// Periodically prune idle device entries to avoid unbounded map growth.
+	if len(g.devices) > 256 {
+		staleCutoff := now.Add(-15 * time.Minute)
+		for id, ds := range g.devices {
+			if id != deviceID && ds.lastSkipAt.Before(staleCutoff) && now.After(ds.cooldownTill) {
+				delete(g.devices, id)
+			}
+		}
+	}
 	return true, "ok"
 }

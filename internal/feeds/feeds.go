@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,7 @@ type Snapshot struct {
 
 type Index struct {
 	mu         sync.RWMutex
+	perFeed    map[string][]Entry
 	byArtist   map[string]Entry
 	byChannel  map[string]Entry
 	statuses   map[string]FeedStatus
@@ -77,6 +79,7 @@ func NewIndex(sources []config.FeedSource, client *http.Client) *Index {
 	copied := make([]config.FeedSource, len(sources))
 	copy(copied, sources)
 	return &Index{
+		perFeed:    make(map[string][]Entry),
 		byArtist:   make(map[string]Entry),
 		byChannel:  make(map[string]Entry),
 		statuses:   statuses,
@@ -106,7 +109,7 @@ type mankidevPayload struct {
 	Artists []struct {
 		Name      string   `json:"name"`
 		ChannelID string   `json:"channelId"`
-		Score     int      `json:"score"`
+		Score     *int     `json:"score"`
 		Signals   []string `json:"signals"`
 	} `json:"artists"`
 }
@@ -121,9 +124,9 @@ func parseMankidev(feedName string, data []byte) ([]Entry, error) {
 		if strings.TrimSpace(a.Name) == "" && strings.TrimSpace(a.ChannelID) == "" {
 			continue
 		}
-		score := a.Score
-		if score == 0 {
-			score = 10
+		score := 10
+		if a.Score != nil {
+			score = *a.Score
 		}
 		out = append(out, Entry{
 			Feed:      feedName,
@@ -161,18 +164,9 @@ func parseSoulOverAI(feedName string, data []byte) ([]Entry, error) {
 			Signals: item.Markers,
 		}
 		if item.YouTube != nil {
-			yt := strings.TrimSpace(*item.YouTube)
-			if strings.HasPrefix(yt, "UC") {
-				entry.ChannelID = yt
-			} else if strings.HasPrefix(yt, "@") {
-				entry.Handle = yt
-			} else if idx := strings.Index(yt, "/channel/"); idx >= 0 {
-				entry.ChannelID = strings.Split(yt[idx+len("/channel/"):], "/")[0]
-			} else if idx := strings.Index(yt, "/@"); idx >= 0 {
-				entry.Handle = "@" + strings.Split(yt[idx+2:], "/")[0]
-			} else if yt != "" {
-				entry.Handle = "@" + yt
-			}
+			chID, handle := extractYouTubeIdentity(*item.YouTube)
+			entry.ChannelID = chID
+			entry.Handle = handle
 		}
 		if entry.Name != "" || entry.ChannelID != "" || entry.Handle != "" {
 			out = append(out, entry)
@@ -181,15 +175,48 @@ func parseSoulOverAI(feedName string, data []byte) ([]Entry, error) {
 	return out, nil
 }
 
+func extractYouTubeIdentity(raw string) (channelID, handle string) {
+	yt := strings.TrimSpace(raw)
+	if yt == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(yt, "UC") && len(yt) >= 16 && !strings.ContainsAny(yt, " \t/?#") {
+		return yt, ""
+	}
+	if strings.HasPrefix(yt, "@") {
+		if idx := strings.IndexAny(yt, "?#/"); idx >= 0 {
+			return "", yt[:idx]
+		}
+		return "", yt
+	}
+	if u, err := url.Parse(yt); err == nil && u.Host != "" {
+		p := strings.Trim(u.Path, "/")
+		if strings.HasPrefix(p, "channel/") {
+			id := strings.Split(strings.TrimPrefix(p, "channel/"), "/")[0]
+			if strings.HasPrefix(id, "UC") && len(id) >= 16 {
+				return id, ""
+			}
+		}
+		if strings.HasPrefix(p, "@") {
+			return "", "@" + strings.Split(strings.TrimPrefix(p, "@"), "/")[0]
+		}
+		return "", ""
+	}
+	if !strings.ContainsAny(yt, " \t:/?#") {
+		return "", "@" + yt
+	}
+	return "", ""
+}
+
 func parseLineList(feedName string, data []byte, allowNames bool) []Entry {
 	var out []Entry
 	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "!") || strings.HasPrefix(line, "#") {
 			continue
 		}
-		// Strip inline comments separated by whitespace + #.
 		if idx := strings.Index(line, " #"); idx >= 0 {
 			line = strings.TrimSpace(line[:idx])
 		}
@@ -268,57 +295,88 @@ func parseAuto(feedName string, data []byte) ([]Entry, error) {
 	return parseLineList(feedName, trimmed, true), nil
 }
 
-// ReplaceFeed replaces entries contributed by a single feed.
+// ReplaceFeed replaces entries contributed by a single feed and rebuilds the merged maps
+// so overlapping entries from other feeds are never dropped.
 func (idx *Index) ReplaceFeed(feedName string, entries []Entry, syncedAt time.Time) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	for k, v := range idx.byArtist {
-		if v.Feed == feedName {
-			delete(idx.byArtist, k)
-		}
-	}
-	for k, v := range idx.byChannel {
-		if v.Feed == feedName {
-			delete(idx.byChannel, k)
-		}
-	}
-
-	for _, e := range entries {
+	copied := make([]Entry, len(entries))
+	for i, e := range entries {
 		e.Feed = feedName
-		if nk := normalize.ArtistKey(e.Name); nk != "" {
-			if existing, ok := idx.byArtist[nk]; !ok || e.Score >= existing.Score {
-				idx.byArtist[nk] = e
-			}
-		}
-		if ck := normalize.ChannelKey(e.ChannelID); ck != "" {
-			if existing, ok := idx.byChannel[ck]; !ok || e.Score >= existing.Score {
-				idx.byChannel[ck] = e
-			}
-		}
-		if hk := normalize.ChannelKey(e.Handle); hk != "" {
-			if existing, ok := idx.byChannel[hk]; !ok || e.Score >= existing.Score {
-				idx.byChannel[hk] = e
-			}
-		}
+		e.Signals = append([]string(nil), e.Signals...)
+		copied[i] = e
 	}
+	if idx.perFeed == nil {
+		idx.perFeed = make(map[string][]Entry)
+	}
+	idx.perFeed[feedName] = copied
+	idx.rebuildLocked()
 
 	st := idx.statuses[feedName]
 	st.Name = feedName
-	st.EntryCount = len(entries)
+	st.EntryCount = len(copied)
 	st.LastSync = syncedAt
 	st.LastError = ""
 	idx.statuses[feedName] = st
 }
 
+func (idx *Index) rebuildLocked() {
+	byA := make(map[string]Entry)
+	byC := make(map[string]Entry)
+	for _, list := range idx.perFeed {
+		for _, e := range list {
+			if nk := normalize.ArtistKey(e.Name); nk != "" {
+				if existing, ok := byA[nk]; !ok || e.Score >= existing.Score {
+					byA[nk] = e
+				}
+			}
+			if ck := normalize.ChannelKey(e.ChannelID); ck != "" {
+				if existing, ok := byC[ck]; !ok || e.Score >= existing.Score {
+					byC[ck] = e
+				}
+			}
+			if hk := normalize.ChannelKey(e.Handle); hk != "" {
+				if existing, ok := byC[hk]; !ok || e.Score >= existing.Score {
+					byC[hk] = e
+				}
+			}
+		}
+	}
+	idx.byArtist = byA
+	idx.byChannel = byC
+}
+
 // SyncAll fetches all enabled feeds concurrently and updates the index atomically per feed.
 func (idx *Index) SyncAll(ctx context.Context) error {
+	return idx.syncMatching(ctx, func(config.FeedSource) bool { return true })
+}
+
+// SyncDue refreshes only enabled feeds whose configured SyncIntervalHours has elapsed.
+func (idx *Index) SyncDue(ctx context.Context) error {
+	now := time.Now().UTC()
+	return idx.syncMatching(ctx, func(s config.FeedSource) bool {
+		idx.mu.RLock()
+		st := idx.statuses[s.Name]
+		idx.mu.RUnlock()
+		if st.LastSync.IsZero() {
+			return true
+		}
+		interval := time.Duration(s.SyncIntervalHours) * time.Hour
+		if interval <= 0 {
+			interval = 24 * time.Hour
+		}
+		return now.Sub(st.LastSync) >= interval
+	})
+}
+
+func (idx *Index) syncMatching(ctx context.Context, shouldSync func(config.FeedSource) bool) error {
 	var firstErr error
 	var errMu sync.Mutex
 	var wg sync.WaitGroup
 
 	for _, src := range idx.sources {
-		if !src.Enabled || strings.TrimSpace(src.URL) == "" {
+		if !src.Enabled || strings.TrimSpace(src.URL) == "" || !shouldSync(src) {
 			continue
 		}
 		wg.Add(1)
@@ -346,6 +404,13 @@ func (idx *Index) SyncAll(ctx context.Context) error {
 }
 
 func (idx *Index) fetchOne(ctx context.Context, src config.FeedSource) ([]Entry, error) {
+	parsedURL, err := url.Parse(strings.TrimSpace(src.URL))
+	if err != nil || (parsedURL.Scheme != "https" && parsedURL.Scheme != "http") {
+		return nil, fmt.Errorf("invalid feed URL scheme for %q", src.URL)
+	}
+	if strings.EqualFold(parsedURL.Hostname(), "169.254.169.254") {
+		return nil, fmt.Errorf("disallowed feed host %q", parsedURL.Hostname())
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.URL, nil)
 	if err != nil {
 		return nil, err
@@ -359,9 +424,12 @@ func (idx *Index) fetchOne(ctx context.Context, src config.FeedSource) ([]Entry,
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFeedBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFeedBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(body) > maxFeedBytes {
+		return nil, fmt.Errorf("feed exceeds maximum allowed size (%d bytes)", maxFeedBytes)
 	}
 	return ParseFeed(src.Name, src.Format, body)
 }
@@ -444,12 +512,36 @@ func (idx *Index) statusesSliceLocked() []FeedStatus {
 func (idx *Index) LoadSnapshot(snap Snapshot) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
-	if snap.ByArtist != nil {
-		idx.byArtist = snap.ByArtist
+	byA := make(map[string]Entry, len(snap.ByArtist))
+	for k, v := range snap.ByArtist {
+		v.Signals = append([]string(nil), v.Signals...)
+		byA[k] = v
 	}
-	if snap.ByChannel != nil {
-		idx.byChannel = snap.ByChannel
+	byC := make(map[string]Entry, len(snap.ByChannel))
+	for k, v := range snap.ByChannel {
+		v.Signals = append([]string(nil), v.Signals...)
+		byC[k] = v
 	}
+	idx.byArtist = byA
+	idx.byChannel = byC
+	// Re-seed perFeed from loaded snapshot so subsequent ReplaceFeed preserves entries.
+	perFeed := make(map[string][]Entry)
+	seen := make(map[string]struct{})
+	addUnique := func(e Entry) {
+		sig := e.Feed + "|" + e.Name + "|" + e.ChannelID + "|" + e.Handle
+		if _, ok := seen[sig]; ok {
+			return
+		}
+		seen[sig] = struct{}{}
+		perFeed[e.Feed] = append(perFeed[e.Feed], e)
+	}
+	for _, e := range byA {
+		addUnique(e)
+	}
+	for _, e := range byC {
+		addUnique(e)
+	}
+	idx.perFeed = perFeed
 	for _, st := range snap.Statuses {
 		if existing, ok := idx.statuses[st.Name]; ok {
 			existing.EntryCount = st.EntryCount

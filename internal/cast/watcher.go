@@ -83,7 +83,7 @@ func (w *Watcher) refresh(ctx context.Context) {
 			continue
 		}
 		port, err := strconv.Atoi(portStr)
-		if err != nil || port <= 0 {
+		if err != nil || port < 1 || port > 65535 {
 			continue
 		}
 		found = append(found, DiscoveredDevice{
@@ -143,41 +143,48 @@ func (w *Watcher) superviseDevice(ctx context.Context, key string, dev Discovere
 		poll = 15 * time.Second
 	}
 
-	client := NewClient(dev, w.cfg.OnlyApps, poll, func(cctx context.Context, d DiscoveredDevice, _ string, track engine.TrackInput) bool {
-		res := w.eng.Check(cctx, track)
-		if res.Verdict != engine.VerdictSkip {
-			return false
-		}
-		pol := w.store.Policy()
-		trackKey := normalize.ArtistKey(res.Artist) + "::" + strings.ToLower(res.Title)
-		ok, guardReason := w.eng.Guard().AllowSkip(key, trackKey, pol.SkipDedupSeconds, pol.MaxConsecutiveSkips, pol.CooldownSeconds)
-		if !ok {
-			w.logger.Info("cast skip suppressed by guard", "device", d.FriendlyName, "artist", res.Artist, "reason", guardReason)
-			return false
-		}
-		w.eng.RecordSkipExecuted(track, res)
-		w.logger.Info("skipping AI track on Cast speaker", "device", d.FriendlyName, "artist", res.Artist, "title", res.Title, "rule", res.MatchedRule)
-		return true
-	}, w.logger)
-
+	var evalWG sync.WaitGroup
+	defer evalWG.Wait()
 	backoff := 2 * time.Second
 	for {
-		w.mu.Lock()
-		st := w.devices[key]
-		st.Connected = true
-		w.devices[key] = st
-		w.mu.Unlock()
+		started := time.Now()
+		client := NewClient(dev, w.cfg.OnlyApps, poll, func(cctx context.Context, d DiscoveredDevice, _ string, track engine.TrackInput, skipFn func() error) {
+			evalWG.Add(1)
+			go func() {
+				defer evalWG.Done()
+				res := w.eng.Check(cctx, track)
+				if res.Verdict != engine.VerdictSkip {
+					return
+				}
+				pol := w.store.Policy()
+				trackKey := normalize.ArtistKey(res.Artist) + "::" + strings.ToLower(strings.TrimSpace(res.Title))
+				ok, guardReason := w.eng.Guard().AllowSkip(key, trackKey, pol.SkipDedupSeconds, pol.MaxConsecutiveSkips, pol.CooldownSeconds)
+				if !ok {
+					w.logger.Info("cast skip suppressed by guard", "device", d.FriendlyName, "artist", res.Artist, "reason", guardReason)
+					return
+				}
+				if err := skipFn(); err != nil {
+					w.logger.Warn("cast skip failed", "device", d.FriendlyName, "artist", res.Artist, "err", err)
+					return
+				}
+				w.eng.RecordSkipExecuted(track, res)
+				w.logger.Info("skipping AI track on Cast speaker", "device", d.FriendlyName, "artist", res.Artist, "title", res.Title, "rule", res.MatchedRule)
+			}()
+		}, w.logger)
+		client.SetOnConnected(func(connected bool) {
+			w.mu.Lock()
+			st := w.devices[key]
+			st.Connected = connected
+			w.devices[key] = st
+			w.mu.Unlock()
+		})
 
 		err := client.Run(ctx)
-
-		w.mu.Lock()
-		st = w.devices[key]
-		st.Connected = false
-		w.devices[key] = st
-		w.mu.Unlock()
-
 		if ctx.Err() != nil {
 			return
+		}
+		if time.Since(started) > 60*time.Second {
+			backoff = 2 * time.Second
 		}
 		w.logger.Debug("cast device disconnected, retrying", "device", dev.FriendlyName, "err", err)
 		select {
@@ -194,19 +201,26 @@ func (w *Watcher) superviseDevice(ctx context.Context, key string, dev Discovere
 func (w *Watcher) deviceAllowed(dev DiscoveredDevice) bool {
 	name := strings.ToLower(dev.FriendlyName)
 	for _, exc := range w.cfg.ExcludeDevices {
+		exc = strings.TrimSpace(exc)
+		if exc == "" {
+			continue
+		}
 		if strings.EqualFold(exc, name) || strings.Contains(name, strings.ToLower(exc)) {
 			return false
 		}
 	}
-	if len(w.cfg.IncludeDevices) == 0 {
-		return true
-	}
+	hasInclude := false
 	for _, inc := range w.cfg.IncludeDevices {
+		inc = strings.TrimSpace(inc)
+		if inc == "" {
+			continue
+		}
+		hasInclude = true
 		if strings.EqualFold(inc, name) || strings.Contains(name, strings.ToLower(inc)) {
 			return true
 		}
 	}
-	return false
+	return !hasInclude
 }
 
 func (w *Watcher) stopAll() {

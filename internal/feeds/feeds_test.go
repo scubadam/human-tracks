@@ -39,6 +39,32 @@ func TestParseMankidevJSON(t *testing.T) {
 	if _, ok := idx.LookupArtist("Low Score Borderline", 6); ok {
 		t.Error("expected low-score artist to be filtered below minScore 6")
 	}
+
+	// Regression: explicit score: 0 must stay 0 (not coerced to 10).
+	zeroSample := []byte(`{"version":1,"artists":[{"name":"Zero Score","score":0}]}`)
+	zeroEntries, err := ParseFeed("mankidev", FormatMankidevJSON, zeroSample)
+	if err != nil || len(zeroEntries) != 1 || zeroEntries[0].Score != 0 {
+		t.Fatalf("expected explicit score 0 preserved, got %+v err=%v", zeroEntries, err)
+	}
+}
+
+func TestFeedReplacePreservesOtherFeedAndYouTubeURLSanity(t *testing.T) {
+	ch, h := extractYouTubeIdentity("https://www.youtube.com/channel/UC1234567890abcdef?si=abc")
+	if ch != "UC1234567890abcdef" || h != "" {
+		t.Fatalf("unexpected identity: ch=%q h=%q", ch, h)
+	}
+	ch, h = extractYouTubeIdentity("https://www.youtube.com/c/CustomLegacyName")
+	if ch != "" || h != "" {
+		t.Fatalf("expected /c/ URL not converted to bogus handle, got ch=%q h=%q", ch, h)
+	}
+
+	idx := NewIndex(nil, nil)
+	idx.ReplaceFeed("feed-a", []Entry{{Name: "Shared Bot", Score: 8}}, idx.ExportSnapshot().UpdatedAt)
+	idx.ReplaceFeed("feed-b", []Entry{{Name: "Shared Bot", Score: 9}}, idx.ExportSnapshot().UpdatedAt)
+	idx.ReplaceFeed("feed-b", nil, idx.ExportSnapshot().UpdatedAt)
+	if e, ok := idx.LookupArtist("Shared Bot", 6); !ok || e.Feed != "feed-a" {
+		t.Fatalf("expected feed-a entry preserved after feed-b cleared, got (%+v, %v)", e, ok)
+	}
 }
 
 func TestParseSoulOverAIJSONIgnoresRemoved(t *testing.T) {

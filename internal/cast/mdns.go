@@ -23,7 +23,7 @@ type DiscoveredDevice struct {
 }
 
 func (d DiscoveredDevice) Addr() string {
-	return fmt.Sprintf("%s:%d", d.Host, d.Port)
+	return net.JoinHostPort(d.Host, fmt.Sprintf("%d", d.Port))
 }
 
 // DiscoverMDNS sends a multicast PTR query for _googlecast._tcp.local. and collects responses.
@@ -93,8 +93,8 @@ func BuildPTRQuery(serviceName string) []byte {
 	}
 	pkt = append(pkt, 0x00) // root terminator
 	var tail [4]byte
-	binary.BigEndian.PutUint16(tail[0:2], 12) // QTYPE PTR
-	binary.BigEndian.PutUint16(tail[2:4], 1)  // QCLASS IN
+	binary.BigEndian.PutUint16(tail[0:2], 12)     // QTYPE PTR
+	binary.BigEndian.PutUint16(tail[2:4], 0x8001) // QCLASS IN + RFC 6762 QU bit (unicast reply)
 	return append(pkt, tail[:]...)
 }
 

@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
 )
+
+const maxWebhookResponseBytes = 256 << 10
 
 type Request struct {
 	Artist    string `json:"artist"`
@@ -61,7 +64,7 @@ func (c *Client) Check(ctx context.Context, reqBody Request) (Response, error) {
 		return Response{}, fmt.Errorf("webhook HTTP %d", resp.StatusCode)
 	}
 	var out Response
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxWebhookResponseBytes)).Decode(&out); err != nil {
 		return Response{}, err
 	}
 	out.Verdict = strings.ToLower(strings.TrimSpace(out.Verdict))

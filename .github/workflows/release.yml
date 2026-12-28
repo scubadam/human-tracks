@@ -62,11 +62,15 @@ jobs:
         uses: azure/setup-helm@v5
 
       - name: Package & Push Helm Chart
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
           CHART_VER=$(grep '^version:' charts/human-tracks/Chart.yaml | awk '{print $2}')
           helm package charts/human-tracks
-          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
-          helm push "human-tracks-${CHART_VER}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts"
+          echo "${GH_TOKEN}" | helm registry login ghcr.io --username "${GH_ACTOR}" --password-stdin
+          helm push "human-tracks-${CHART_VER}.tgz" "oci://ghcr.io/${REPO_OWNER}/charts"
 
   build-binaries-and-apk:
     name: Build Release Artifacts (Go Binaries + Android APK)
@@ -101,8 +105,8 @@ jobs:
       - name: Build Android APK
         working-directory: android
         run: |
-          ./gradlew --no-daemon assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../dist/human-tracks-android.apk
+          ./gradlew --no-daemon assembleRelease
+          cp app/build/outputs/apk/release/app-release-unsigned.apk ../dist/human-tracks-android-unsigned.apk
 
       - name: Generate SHA256 Checksums
         run: |

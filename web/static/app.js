@@ -5,15 +5,44 @@ import {
   verdictBadgeClass,
 } from './helpers.mjs';
 
+const TOKEN_STORAGE_KEY = 'human_tracks_api_token';
+
+function showError(message) {
+  const banner = document.getElementById('error-banner');
+  if (!banner) return;
+  if (!message) {
+    banner.textContent = '';
+    banner.classList.add('hidden');
+    return;
+  }
+  banner.textContent = message;
+  banner.classList.remove('hidden');
+}
+
+function setAuthPromptVisible(visible) {
+  const panel = document.getElementById('auth-panel');
+  if (!panel) return;
+  panel.classList.toggle('hidden', !visible);
+}
+
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
-    ...options,
-  });
+  const token = sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  const headers = {
+    ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(options.headers || {}),
+  };
+  const res = await fetch(path, { ...options, headers });
+  if (res.status === 401) {
+    sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    setAuthPromptVisible(true);
+    throw new Error('Unauthorized — enter your HUMAN_TRACKS_API_TOKEN above.');
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
     throw new Error(err.error || `HTTP ${res.status}`);
   }
+  setAuthPromptVisible(false);
   return res.json();
 }
 
@@ -81,6 +110,7 @@ async function refreshAll() {
     api('/api/v1/lists'),
     api('/api/v1/history?limit=100'),
   ]);
+  showError('');
 
   document.getElementById('stat-mode').textContent = status.policy.mode;
   document.getElementById('stat-artists').textContent = String(status.feed_artists || 0);
@@ -98,6 +128,24 @@ async function refreshAll() {
   renderLists(lists);
   renderHistory(history.entries);
 }
+
+async function runAction(fn) {
+  try {
+    showError('');
+    await fn();
+  } catch (err) {
+    showError(err.message || 'Request failed');
+  }
+}
+
+document.getElementById('auth-form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const tok = document.getElementById('auth-token-input').value.trim();
+  if (!tok) return;
+  sessionStorage.setItem(TOKEN_STORAGE_KEY, tok);
+  document.getElementById('auth-token-input').value = '';
+  runAction(refreshAll);
+});
 
 document.getElementById('check-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
@@ -127,69 +175,80 @@ document.getElementById('check-form').addEventListener('submit', async (ev) => {
   }
 });
 
-document.getElementById('list-form').addEventListener('submit', async (ev) => {
+document.getElementById('list-form').addEventListener('submit', (ev) => {
   ev.preventDefault();
   const target = document.getElementById('list-target').value;
   const kind = document.getElementById('list-kind').value;
   const value = document.getElementById('list-value').value.trim();
-  await api(`/api/v1/lists/${target}`, {
-    method: 'POST',
-    body: JSON.stringify({ kind, value }),
+  runAction(async () => {
+    await api(`/api/v1/lists/${target}`, {
+      method: 'POST',
+      body: JSON.stringify({ kind, value }),
+    });
+    document.getElementById('list-value').value = '';
+    await refreshAll();
   });
-  document.getElementById('list-value').value = '';
-  await refreshAll();
 });
 
-document.addEventListener('click', async (ev) => {
+document.addEventListener('click', (ev) => {
   const rm = ev.target.closest('[data-remove-value]');
   if (rm) {
-    await api(`/api/v1/lists/${rm.dataset.removeTarget}`, {
-      method: 'DELETE',
-      body: JSON.stringify({ kind: rm.dataset.removeKind, value: rm.dataset.removeValue }),
+    runAction(async () => {
+      await api(`/api/v1/lists/${rm.dataset.removeTarget}`, {
+        method: 'DELETE',
+        body: JSON.stringify({ kind: rm.dataset.removeKind, value: rm.dataset.removeValue }),
+      });
+      await refreshAll();
     });
-    await refreshAll();
     return;
   }
   const quick = ev.target.closest('[data-quick-artist]');
   if (quick) {
-    await api(`/api/v1/lists/${quick.dataset.quickTarget}`, {
-      method: 'POST',
-      body: JSON.stringify({ kind: 'artist', value: quick.dataset.quickArtist }),
+    runAction(async () => {
+      await api(`/api/v1/lists/${quick.dataset.quickTarget}`, {
+        method: 'POST',
+        body: JSON.stringify({ kind: 'artist', value: quick.dataset.quickArtist }),
+      });
+      await refreshAll();
     });
-    await refreshAll();
   }
 });
 
-document.getElementById('policy-form').addEventListener('submit', async (ev) => {
+document.getElementById('policy-form').addEventListener('submit', (ev) => {
   ev.preventDefault();
-  const current = await api('/api/v1/policy');
-  current.mode = document.getElementById('pol-mode').value;
-  current.default_action = document.getElementById('pol-action').value;
-  current.min_feed_score = Number(document.getElementById('pol-score').value) || 6;
-  current.protect_known_human_homonyms = document.getElementById('pol-homonyms').checked;
-  current.skip_on_ai_disclosure = document.getElementById('pol-disclosure').checked;
-  await api('/api/v1/policy', { method: 'PUT', body: JSON.stringify(current) });
-  document.getElementById('policy-status').textContent = 'Saved';
-  await refreshAll();
-});
-
-document.getElementById('sync-feeds-btn').addEventListener('click', async (ev) => {
-  ev.target.disabled = true;
-  ev.target.textContent = 'Syncing...';
-  try {
-    await api('/api/v1/feeds/sync', { method: 'POST' });
+  runAction(async () => {
+    const current = await api('/api/v1/policy');
+    current.mode = document.getElementById('pol-mode').value;
+    current.default_action = document.getElementById('pol-action').value;
+    current.min_feed_score = Number(document.getElementById('pol-score').value) || 6;
+    current.protect_known_human_homonyms = document.getElementById('pol-homonyms').checked;
+    current.skip_on_ai_disclosure = document.getElementById('pol-disclosure').checked;
+    await api('/api/v1/policy', { method: 'PUT', body: JSON.stringify(current) });
+    document.getElementById('policy-status').textContent = 'Saved';
     await refreshAll();
-  } finally {
-    ev.target.disabled = false;
-    ev.target.textContent = 'Sync Feeds';
-  }
+  });
 });
 
-document.getElementById('clear-history-btn').addEventListener('click', async () => {
-  await api('/api/v1/history', { method: 'DELETE' });
-  await refreshAll();
+document.getElementById('sync-feeds-btn').addEventListener('click', (ev) => {
+  const btn = ev.target;
+  runAction(async () => {
+    btn.disabled = true;
+    btn.textContent = 'Syncing...';
+    try {
+      await api('/api/v1/feeds/sync', { method: 'POST', body: '{}' });
+      await refreshAll();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Sync Feeds';
+    }
+  });
 });
 
-refreshAll().catch((err) => {
-  document.getElementById('stat-mode').textContent = err.message;
+document.getElementById('clear-history-btn').addEventListener('click', () => {
+  runAction(async () => {
+    await api('/api/v1/history', { method: 'DELETE' });
+    await refreshAll();
+  });
 });
+
+runAction(refreshAll);

@@ -18,5 +18,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /mock-ecosystem /usr/local/bin/mock-ecosystem
 
+USER 65532:65532
 EXPOSE 8081 8009 8123
 ENTRYPOINT ["/usr/local/bin/mock-ecosystem"]
