@@ -42,7 +42,7 @@ func TestStorePersistenceAndCacheInvalidation(t *testing.T) {
 	}
 	s.PutCached("rainbow", CachedVerdict{Verdict: "ALLOW", ArtistKey: "rainbow"})
 	s.PutCached("ai", CachedVerdict{Verdict: "ALLOW", ArtistKey: "ai"})
-	s.PutCached("chkey1", CachedVerdict{Verdict: "ALLOW", ChannelKey: "UC1234567890abcdef"})
+	s.PutCached("chkey1", CachedVerdict{Verdict: "ALLOW", ChannelKey: "UC0000000000000000000011"})
 	if err := s.ModifyList("block", true, "artist", "ai"); err != nil {
 		t.Fatalf("ModifyList short artist error = %v", err)
 	}
@@ -52,7 +52,7 @@ func TestStorePersistenceAndCacheInvalidation(t *testing.T) {
 	if _, ok := s.GetCached("ai"); ok {
 		t.Fatal("expected 'ai' cache entry evicted")
 	}
-	if err := s.ModifyList("block", true, "channel_id", "UC1234567890abcdef"); err != nil {
+	if err := s.ModifyList("block", true, "channel_id", "UC0000000000000000000011"); err != nil {
 		t.Fatalf("ModifyList channel error = %v", err)
 	}
 	if _, ok := s.GetCached("chkey1"); ok {
