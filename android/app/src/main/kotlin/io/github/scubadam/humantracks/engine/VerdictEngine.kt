@@ -9,7 +9,8 @@ class VerdictEngine(
     val guard: SkipGuard = SkipGuard(),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val cacheTtlMs: Long = 24L * 60L * 60L * 1000L,
-    private val maxCacheEntries: Int = 512
+    private val maxCacheEntries: Int = 512,
+    private val allowFeedProvider: () -> FeedIndex = { FeedIndex() }
 ) {
     private data class CacheEntry(val result: VerdictResult, val cachedAtMs: Long)
 
@@ -57,6 +58,33 @@ class VerdictEngine(
             return VerdictResult(split.primary, split.inferredTitle, "ALLOW", "none", "user_allowlist", listOf(reason))
         }
 
+        // 1b. Community / custom verified-human allowlist feeds.
+        val allowIndex = allowFeedProvider()
+        if (chanKey.isNotEmpty()) {
+            allowIndex.lookupChannel(chanKey, 1)?.let { hit ->
+                return VerdictResult(
+                    split.primary,
+                    split.inferredTitle,
+                    "ALLOW",
+                    "none",
+                    "community_allowlist_feed",
+                    listOf("channel $chanKey listed in verified-human feed ${hit.feed}")
+                )
+            }
+        }
+        for (candidate in artistsToCheck) {
+            allowIndex.lookupArtist(candidate, 1)?.let { hit ->
+                return VerdictResult(
+                    split.primary,
+                    split.inferredTitle,
+                    "ALLOW",
+                    "none",
+                    "community_allowlist_feed",
+                    listOf("artist '$candidate' listed in verified-human feed ${hit.feed}")
+                )
+            }
+        }
+
         // 2. User Blocklist.
         matchUserList(artistsToCheck, chanKey, policy.blockArtists, policy.blockChannelIds, policy.blockPatterns)?.let { reason ->
             return VerdictResult(split.primary, split.inferredTitle, "SKIP", actionOnSkip, "user_blocklist", listOf(reason))
@@ -102,21 +130,26 @@ class VerdictEngine(
         }
         for (candidate in artistsToCheck) {
             val hit = index.lookupArtist(candidate, policy.minFeedScore) ?: continue
-            if (policy.protectKnownHumanHomonyms && policy.mode != DetectionMode.BLOCKLIST_ONLY && musicBrainz != null) {
+            if (policy.protectKnownHumanHomonyms && policy.musicBrainzEnabled && policy.mode != DetectionMode.BLOCKLIST_ONLY && musicBrainz != null) {
                 val hKey = "${policy.humanCutoffYear}|${ArtistNormalizer.artistKey(candidate)}"
                 getCached(homonymCache, hKey)?.let { cached ->
                     return cached.copy(artist = split.primary, title = split.inferredTitle, cached = true)
                 }
                 val ev = musicBrainz.lookupArtist(candidate)
                 if (ev != null) {
-                    val res = if (ev.found && ev.earliestYear in 1 until policy.humanCutoffYear) {
+                    val res = if (isVerifiedHuman(ev, policy.humanCutoffYear)) {
+                        val reason = if (ev.earliestYear in 1 until policy.humanCutoffYear) {
+                            "name '$candidate' appears in ${hit.feed}, but MusicBrainz lists artist since ${ev.earliestYear}"
+                        } else {
+                            "name '$candidate' appears in ${hit.feed}, but MusicBrainz links a trusted human music profile"
+                        }
                         VerdictResult(
                             split.primary,
                             split.inferredTitle,
                             "ALLOW",
                             "none",
                             "protected_human_homonym",
-                            listOf("name '$candidate' appears in ${hit.feed}, but MusicBrainz lists artist since ${ev.earliestYear}")
+                            listOf(reason)
                         )
                     } else {
                         VerdictResult(
@@ -148,19 +181,19 @@ class VerdictEngine(
 
         // 7. Live MusicBrainz verification (never cache transient errors).
         var providerErrored = false
-        val result = if (policy.mode != DetectionMode.BLOCKLIST_ONLY && musicBrainz != null && split.primary.isNotEmpty()) {
+        val result = if (policy.musicBrainzEnabled && policy.mode != DetectionMode.BLOCKLIST_ONLY && musicBrainz != null && split.primary.isNotEmpty()) {
             val ev = musicBrainz.lookupArtist(split.primary)
             if (ev == null) {
                 providerErrored = true
             }
-            if (ev != null && ev.found && ev.earliestYear in 1 until policy.humanCutoffYear) {
+            if (ev != null && isVerifiedHuman(ev, policy.humanCutoffYear)) {
                 VerdictResult(
                     split.primary,
                     split.inferredTitle,
                     "ALLOW",
                     "none",
                     "verified_human_footprint",
-                    listOf("verified MusicBrainz artist since ${ev.earliestYear}")
+                    listOf(verifiedHumanReason(ev, policy.humanCutoffYear))
                 )
             } else if (policy.mode == DetectionMode.STRICT) {
                 VerdictResult(
@@ -205,6 +238,18 @@ class VerdictEngine(
             putCached(cache, cacheKey, result)
         }
         return result
+    }
+
+    private fun isVerifiedHuman(ev: HumanEvidence, cutoffYear: Int): Boolean {
+        return ev.found && ((ev.earliestYear in 1 until cutoffYear) || ev.hasHumanLinks)
+    }
+
+    private fun verifiedHumanReason(ev: HumanEvidence, cutoffYear: Int): String {
+        return if (ev.earliestYear in 1 until cutoffYear) {
+            "verified MusicBrainz artist since ${ev.earliestYear}"
+        } else {
+            "verified MusicBrainz artist with trusted human music profile"
+        }
     }
 
     @Synchronized

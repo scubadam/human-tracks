@@ -11,6 +11,21 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
+enum class FeedKind {
+    AI_BLOCKLIST,
+    HUMAN_ALLOWLIST
+}
+
+data class FeedDescriptor(
+    val id: String,
+    val title: String,
+    val description: String,
+    val url: String,
+    val homepageUrl: String,
+    val format: String,
+    val kind: FeedKind = FeedKind.AI_BLOCKLIST
+)
+
 @Serializable
 data class FeedEntry(
     val feed: String,
@@ -64,29 +79,49 @@ class FeedIndex(
             }
             return FeedIndex(artists, channels)
         }
+
+        fun countStats(entries: List<FeedEntry>): Pair<Int, Int> {
+            val idx = fromEntries(entries)
+            return idx.artistCount to idx.channelCount
+        }
     }
 }
 
 object FeedParser {
     private val json = Json { ignoreUnknownKeys = true }
 
-    val defaultFeeds: List<Triple<String, String, String>> = listOf(
-        Triple(
-            "mankidev-aimusic",
-            "https://raw.githubusercontent.com/mankidev/aimusic-blocklist/HEAD/data/blocklist.json",
-            "mankidev_json"
+    val defaultFeedCatalog: List<FeedDescriptor> = listOf(
+        FeedDescriptor(
+            id = "mankidev-aimusic",
+            title = "mankidev/aimusic-blocklist",
+            description = "Scored AI artist names & YouTube channel IDs (filtered by min score).",
+            url = "https://raw.githubusercontent.com/mankidev/aimusic-blocklist/HEAD/data/blocklist.json",
+            homepageUrl = "https://github.com/mankidev/aimusic-blocklist",
+            format = "mankidev_json",
+            kind = FeedKind.AI_BLOCKLIST
         ),
-        Triple(
-            "soul-over-ai",
-            "https://raw.githubusercontent.com/xoundbyte/soul-over-ai/HEAD/dist/artists.json",
-            "soul_over_ai_json"
+        FeedDescriptor(
+            id = "soul-over-ai",
+            title = "xoundbyte/soul-over-ai",
+            description = "Community-curated AI artist names, handles & channels (honors appeals).",
+            url = "https://raw.githubusercontent.com/xoundbyte/soul-over-ai/HEAD/dist/artists.json",
+            homepageUrl = "https://github.com/xoundbyte/soul-over-ai",
+            format = "soul_over_ai_json",
+            kind = FeedKind.AI_BLOCKLIST
         ),
-        Triple(
-            "aislist",
-            "https://raw.githubusercontent.com/Override92/AiSList/HEAD/AiSList/aislist_blocklist.txt",
-            "aislist_txt"
+        FeedDescriptor(
+            id = "aislist",
+            title = "Override92/AiSList",
+            description = "YouTube Music AI UC... channel IDs (best paired with self-hosted server lookup).",
+            url = "https://raw.githubusercontent.com/Override92/AiSList/HEAD/AiSList/aislist_blocklist.txt",
+            homepageUrl = "https://github.com/Override92/AiSList",
+            format = "aislist_txt",
+            kind = FeedKind.AI_BLOCKLIST
         )
     )
+
+    val defaultFeeds: List<Triple<String, String, String>> =
+        defaultFeedCatalog.map { Triple(it.id, it.url, it.format) }
 
     fun parse(feedName: String, format: String, raw: String): List<FeedEntry> {
         return when (format.lowercase().trim()) {

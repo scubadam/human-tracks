@@ -22,10 +22,19 @@ enum class CollabPolicy {
 }
 
 @Serializable
+enum class ThemeMode(val wireName: String, val label: String) {
+    SYSTEM("system", "System"),
+    DARK("dark", "Dark"),
+    LIGHT("light", "Light")
+}
+
+@Serializable
 data class PolicyConfig(
     val mode: DetectionMode = DetectionMode.CONSERVATIVE,
     val skipAction: SkipAction = SkipAction.SKIP_ONLY,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val minFeedScore: Int = 6,
+    val musicBrainzEnabled: Boolean = true,
     val protectKnownHumanHomonyms: Boolean = true,
     val skipOnAiDisclosure: Boolean = true,
     val collabPolicy: CollabPolicy = CollabPolicy.ANY_BLOCKED,
@@ -47,7 +56,9 @@ data class PolicyConfig(
     val blockArtists: List<String> = emptyList(),
     val blockChannelIds: List<String> = emptyList(),
     val blockPatterns: List<String> = emptyList(),
-    val customFeedUrls: List<String> = emptyList()
+    val customFeedUrls: List<String> = emptyList(),
+    val customAllowFeedUrls: List<String> = emptyList(),
+    val disabledFeeds: Set<String> = emptySet()
 )
 
 @Serializable
