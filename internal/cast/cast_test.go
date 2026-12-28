@@ -194,7 +194,15 @@ func TestClientMockCastV2SpeakerSkipsAITrack(t *testing.T) {
 			return strings.Contains(tr.Title, "AI Slop Farm")
 		}, nil)
 
-	go func() { _ = client.Run(ctx) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = client.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
 
 	select {
 	case <-pongCh:

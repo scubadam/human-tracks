@@ -120,7 +120,15 @@ func TestWatcherAuthAndSkipsAITrack(t *testing.T) {
 	defer cancel()
 
 	watcher := NewWatcher(cfg.HomeAssistant, eng, st, nil)
-	go watcher.Start(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watcher.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
 
 	select {
 	case eid := <-serviceCalled:

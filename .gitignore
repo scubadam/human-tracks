@@ -7,7 +7,7 @@
 coverage.txt
 
 # Runtime data and local overrides
-data/
+/data/
 *.db
 *.db-journal
 *.db-wal
