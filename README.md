@@ -86,7 +86,7 @@ flowchart LR
 
 ### 1. Android APK (Standalone — Android Auto & YouTube Music)
 
-1. Download `human-tracks-debug-apk` from **GitHub Actions** artifacts (or build locally with `cd android && ./gradlew assembleDebug`).
+1. Download the signed `human-tracks-android.apk` from **GitHub Releases** (or grab a development `human-tracks-debug-apk` artifact from **GitHub Actions**, or build locally with `cd android && ./gradlew assembleDebug`).
 2. Install the APK on your Android phone and open **human-tracks**.
 3. Tap **Grant Notification Access** and enable **human-tracks Media Session Guard**. *(On Android 13+/14+, if the toggle is greyed out for a sideloaded APK, first open **Settings → Apps → human-tracks → ⋮ → Allow restricted settings**.)*
 4. Open **Lists & Feeds → Sync Feeds Now** to pull the latest community AI blocklists onto your device.
@@ -190,6 +190,7 @@ docker compose --env-file .devcontainer/.env -f .devcontainer/docker-compose.dev
 - Track verdicts and history stay strictly inside your local `data/state.json` (server) or app-private storage (Android), with one-click clearing and a `keep_history: false` option.
 - The Go server defaults to listening on `127.0.0.1:8080` and enforces Go's `CrossOriginProtection` plus `Content-Type: application/json` checks; when running on a LAN/container (`HUMAN_TRACKS_LISTEN=:8080`), set `HUMAN_TRACKS_API_TOKEN`.
 - Android's `network_security_config.xml` forces HTTPS for `musicbrainz.org`, `github.com`, `githubusercontent.com`, and `youtube.com`, while allowing plaintext HTTP only so users can connect to a local LAN server; use a TLS reverse proxy if exposing the server outside your home network.
+- Official release APKs (`human-tracks-android.apk`) are signed with Subject DN `CN=human-tracks, OU=Open Source, O=scubadam, C=XX` and public SHA-256 certificate fingerprint `C1:2F:6D:28:C4:D1:47:31:B5:8B:B9:A8:6B:C5:5B:CA:DE:CC:74:2F:A4:AE:13:93:9A:6B:42:27:EE:5F:70:D4`. Verify downloaded APKs offline with `apksigner verify --print-certs human-tracks-android.apk`.
 - See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 
 ## License
