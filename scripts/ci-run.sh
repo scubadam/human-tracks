@@ -25,7 +25,14 @@ run_hygiene() {
         exit 1
       fi
     fi
-    if ! grep -q "compileSdk = ${ANDROID_COMPILE_SDK}" android/app/build.gradle.kts; then
+    if [[ "${ANDROID_COMPILE_SDK}" == *.* ]]; then
+      local sdk_major="${ANDROID_COMPILE_SDK%%.*}"
+      local sdk_minor="${ANDROID_COMPILE_SDK#*.}"
+      if ! grep -q "compileSdk = ${sdk_major}" android/app/build.gradle.kts || ! grep -q "compileSdkMinor = ${sdk_minor}" android/app/build.gradle.kts; then
+        echo "FAIL: android/app/build.gradle.kts compileSdk/compileSdkMinor does not match ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK}"
+        exit 1
+      fi
+    elif ! grep -q "compileSdk = ${ANDROID_COMPILE_SDK}" android/app/build.gradle.kts; then
       echo "FAIL: android/app/build.gradle.kts compileSdk does not match ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK}"
       exit 1
     fi

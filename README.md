@@ -149,9 +149,9 @@ All local builds, DevContainers, and GitHub Actions CI jobs share the exact same
 
 | Profile | Config | Includes |
 | :--- | :--- | :--- |
-| **Full-Stack (default)** | `.devcontainer/devcontainer.json` | Go 1.27, JDK 21, Android SDK 35, Node 22, Helm 3.17 + `mock-ecosystem` |
+| **Full-Stack (default)** | `.devcontainer/devcontainer.json` | Go 1.27, JDK 21, Android SDK 37.2, Node 22, Helm 3.17 + `mock-ecosystem` |
 | **Backend** | `.devcontainer/backend/devcontainer.json` | Go 1.27, Node 22, Helm 3.17 + `mock-ecosystem` |
-| **Android** | `.devcontainer/android/devcontainer.json` | JDK 21, Android SDK 35 + `mock-ecosystem` |
+| **Android** | `.devcontainer/android/devcontainer.json` | JDK 21, Android SDK 37.2 + `mock-ecosystem` |
 
 ### Built-In `mock-ecosystem` Service
 
