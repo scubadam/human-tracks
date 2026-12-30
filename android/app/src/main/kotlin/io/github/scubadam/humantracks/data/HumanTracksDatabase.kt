@@ -29,9 +29,19 @@ class HumanTracksDatabase(
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
+    init {
+        setWriteAheadLoggingEnabled(true)
+    }
+
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
-        db.enableWriteAheadLogging()
+        if (!db.isReadOnly) {
+            runCatching {
+                db.enableWriteAheadLogging()
+            }.onFailure {
+                Log.w(TAG, "Unable to enable WAL mode", it)
+            }
+        }
         runCatching {
             db.rawQuery("PRAGMA synchronous = NORMAL", null).use { it.moveToFirst() }
         }.onFailure {
@@ -169,13 +179,8 @@ class HumanTracksDatabase(
 
             db.execSQL(
                 """
-                INSERT INTO feed_sources (feed_id, kind, artist_count, channel_count, last_sync_ms)
+                INSERT OR REPLACE INTO feed_sources (feed_id, kind, artist_count, channel_count, last_sync_ms)
                 VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(feed_id) DO UPDATE SET
-                    kind = excluded.kind,
-                    artist_count = excluded.artist_count,
-                    channel_count = excluded.channel_count,
-                    last_sync_ms = excluded.last_sync_ms
                 """.trimIndent(),
                 arrayOf<Any>(feedId, kind.name, artists.size, channels.size, syncedAtMs)
             )
@@ -359,11 +364,8 @@ class HumanTracksDatabase(
                     db.execSQL("DELETE FROM verdict_cache WHERE cached_at_ms < ?", arrayOf(cutoff))
                     db.execSQL(
                         """
-                        INSERT INTO verdict_cache (namespace, cache_key, verdict_json, cached_at_ms)
+                        INSERT OR REPLACE INTO verdict_cache (namespace, cache_key, verdict_json, cached_at_ms)
                         VALUES (?, ?, ?, ?)
-                        ON CONFLICT(namespace, cache_key) DO UPDATE SET
-                            verdict_json = excluded.verdict_json,
-                            cached_at_ms = excluded.cached_at_ms
                         """.trimIndent(),
                         arrayOf<Any>(namespace, key, payload, nowMs)
                     )

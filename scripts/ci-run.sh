@@ -109,8 +109,72 @@ run_android() {
   export ANDROID_HOME="$ah"
   export ANDROID_SDK_ROOT="$ah"
 
-  (cd android && ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug)
+  (cd android && ./gradlew --no-daemon testDebugUnitTest lintDebug assembleDebug assembleDebugAndroidTest)
   ls -lh android/app/build/outputs/apk/debug/app-debug.apk
+}
+
+run_android_emulator() {
+  echo "=== [android-emulator] Instrumented tests on real Android emulator ==="
+  local jh ah
+  jh="$(detect_java_home)"
+  if [[ -z "$jh" ]]; then
+    echo "FAIL: No JDK containing bin/javac found."
+    exit 1
+  fi
+  ah="$(detect_android_home)"
+  if [[ -z "$ah" ]]; then
+    echo "FAIL: No Android SDK directory found."
+    exit 1
+  fi
+  export JAVA_HOME="$jh"
+  export ANDROID_HOME="$ah"
+  export ANDROID_SDK_ROOT="$ah"
+  export PATH="${JAVA_HOME}/bin:${ANDROID_HOME}/emulator:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/cmdline-tools/latest/bin:${PATH}"
+
+  EMU_PID=""
+  cleanup_emulator() {
+    if [[ -n "${EMU_PID:-}" ]] && kill -0 "${EMU_PID}" 2>/dev/null; then
+      adb emu kill >/dev/null 2>&1 || kill "${EMU_PID}" >/dev/null 2>&1 || true
+      wait "${EMU_PID}" >/dev/null 2>&1 || true
+    fi
+  }
+  trap cleanup_emulator EXIT
+
+  local connected
+  connected="$(adb devices | awk 'NR>1 && $2=="device" {print $1}' | head -n 1 || true)"
+  if [[ -z "$connected" ]]; then
+    if [[ ! -e /dev/kvm ]]; then
+      echo "FAIL: No connected Android device/emulator found and /dev/kvm is unavailable."
+      exit 1
+    fi
+    local avd="${AVD_NAME:-human-tracks-api35}"
+    echo "Starting headless emulator AVD=${avd}..."
+    emulator -avd "$avd" -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -wipe-data >/tmp/human-tracks-emulator.log 2>&1 &
+    EMU_PID=$!
+
+    adb wait-for-device
+    local deadline=$((SECONDS + 180))
+    while true; do
+      local booted
+      booted="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+      if [[ "$booted" == "1" ]]; then
+        break
+      fi
+      if (( SECONDS >= deadline )); then
+        echo "FAIL: Timed out waiting for emulator boot."
+        tail -n 50 /tmp/human-tracks-emulator.log || true
+        exit 1
+      fi
+      sleep 2
+    done
+    adb shell settings put global window_animation_scale 0 || true
+    adb shell settings put global transition_animation_scale 0 || true
+    adb shell settings put global animator_duration_scale 0 || true
+  else
+    echo "Using already-connected Android device/emulator: ${connected}"
+  fi
+
+  (cd android && ./gradlew --no-daemon connectedDebugAndroidTest)
 }
 
 case "$TASK" in
@@ -126,6 +190,9 @@ case "$TASK" in
   android)
     run_android
     ;;
+  android-emulator)
+    run_android_emulator
+    ;;
   all)
     run_hygiene
     run_backend
@@ -133,7 +200,7 @@ case "$TASK" in
     run_android
     ;;
   *)
-    echo "Usage: $0 {hygiene|backend|integration|android|all}"
+    echo "Usage: $0 {hygiene|backend|integration|android|android-emulator|all}"
     exit 2
     ;;
 esac

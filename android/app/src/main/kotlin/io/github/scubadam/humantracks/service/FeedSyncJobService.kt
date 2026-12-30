@@ -21,9 +21,12 @@ object FeedSyncScheduler {
     const val SYNC_INTERVAL_MS = 24L * 60L * 60L * 1000L
 
     fun syncSchedule(context: Context, policy: PolicyConfig) {
-        val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
+        val scheduler = runCatching { context.getSystemService(JobScheduler::class.java) }
+            .onFailure { Log.w(TAG, "Unable to obtain JobScheduler", it) }
+            .getOrNull() ?: return
         if (!policy.autoSyncEnabled) {
-            scheduler.cancel(SYNC_JOB_ID)
+            runCatching { scheduler.cancel(SYNC_JOB_ID) }
+                .onFailure { Log.w(TAG, "Failed to cancel 24h feed auto-sync job", it) }
             return
         }
 
@@ -33,7 +36,7 @@ object FeedSyncScheduler {
             JobInfo.NETWORK_TYPE_ANY
         }
 
-        val existing = scheduler.getPendingJob(SYNC_JOB_ID)
+        val existing = runCatching { scheduler.getPendingJob(SYNC_JOB_ID) }.getOrNull()
         if (existing != null &&
             existing.intervalMillis == SYNC_INTERVAL_MS &&
             existing.hasNetworkType(desiredNetwork)
@@ -41,19 +44,39 @@ object FeedSyncScheduler {
             return
         }
 
-        val jobInfo = JobInfo.Builder(
-            SYNC_JOB_ID,
-            ComponentName(context, FeedSyncJobService::class.java)
-        )
-            .setPeriodic(SYNC_INTERVAL_MS)
-            .setRequiredNetworkType(desiredNetwork)
-            .setPersisted(true)
-            .build()
-
-        val result = scheduler.schedule(jobInfo)
-        if (result != JobScheduler.RESULT_SUCCESS) {
-            Log.w(TAG, "Failed to schedule 24h feed auto-sync job (result=$result)")
+        val persistedOk = scheduleJob(context, scheduler, desiredNetwork, persisted = true)
+        if (!persistedOk) {
+            Log.w(TAG, "Retrying 24h feed auto-sync job without persistence")
+            scheduleJob(context, scheduler, desiredNetwork, persisted = false)
         }
+    }
+
+    private fun scheduleJob(
+        context: Context,
+        scheduler: JobScheduler,
+        desiredNetwork: Int,
+        persisted: Boolean
+    ): Boolean {
+        return runCatching {
+            val jobInfo = JobInfo.Builder(
+                SYNC_JOB_ID,
+                ComponentName(context, FeedSyncJobService::class.java)
+            )
+                .setPeriodic(SYNC_INTERVAL_MS)
+                .setRequiredNetworkType(desiredNetwork)
+                .setPersisted(persisted)
+                .build()
+
+            val result = scheduler.schedule(jobInfo)
+            if (result != JobScheduler.RESULT_SUCCESS) {
+                Log.w(TAG, "Failed to schedule 24h feed auto-sync job (persisted=$persisted, result=$result)")
+                false
+            } else {
+                true
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Exception scheduling 24h feed auto-sync job (persisted=$persisted)", err)
+        }.getOrDefault(false)
     }
 
     @Suppress("DEPRECATION")

@@ -1,0 +1,16 @@
+{
+  "name": "human-tracks (Android 15 Emulator Instrumented Tests)",
+  "dockerComposeFile": "../docker-compose.dev.yml",
+  "service": "android-emulator",
+  "workspaceFolder": "/workspace",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "fwcd.kotlin",
+        "ms-azuretools.vscode-docker",
+        "redhat.vscode-yaml"
+      ]
+    }
+  },
+  "postCreateCommand": "./scripts/ci-run.sh android-emulator"
+}
