@@ -7,15 +7,14 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.HandlerThread
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.hasScrollAction
-import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollToNode
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -221,7 +220,9 @@ class RealPlaybackFlowInstrumentedTest {
 
         composeRule.onNodeWithText("Dashboard").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Portishead — Sour Times").assertExists()
+        // Appears in both Now Playing and Recent Activity cards.
+        composeRule.onAllNodesWithText("Portishead — Sour Times").assertCountEquals(2)
+        composeRule.onNodeWithText("ALLOW (conservative_allow_unlisted)").assertExists()
 
         playAndWait(service, container, "Portishead", "Roads")
         assertEquals("verified_human_cached", container.history.value.first().matchedRule)
@@ -295,8 +296,9 @@ class RealPlaybackFlowInstrumentedTest {
         assertFalse(container.history.value.first().skipped)
 
         composeRule.waitForIdle()
-        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("The Velvet Sundown — Dust on the Wind"))
-        composeRule.onNodeWithText("The Velvet Sundown — Dust on the Wind").assertExists()
+        // Newest AI track appears in both Now Playing and top Recent Activity card without "· skipped".
+        composeRule.onAllNodesWithText("The Velvet Sundown — Dust on the Wind").assertCountEquals(2)
+        composeRule.onNodeWithText("SKIP (community_blocklist_artist)").assertExists()
 
         // 8. User blocklist override beats permanent verified_humans cache.
         container.addBlockArtist("Portishead")
