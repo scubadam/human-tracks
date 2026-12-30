@@ -86,6 +86,28 @@ services:
         condition: service_healthy
     command: sleep infinity
 
+  android-emulator:
+    profiles: ["emulator"]
+    build:
+      context: .
+      dockerfile: Dockerfile.android-emulator
+      args:
+        ANDROID_BASE_IMAGE: ${ANDROID_BASE_IMAGE:-eclipse-temurin:21-jdk-noble}
+        ANDROID_COMPILE_SDK: ${ANDROID_COMPILE_SDK:-37.2}
+        ANDROID_BUILD_TOOLS: ${ANDROID_BUILD_TOOLS:-37.0.0}
+        ANDROID_CMDLINE_TOOLS_REV: ${ANDROID_CMDLINE_TOOLS_REV:-11076708}
+        ANDROID_EMULATOR_API: ${ANDROID_EMULATOR_API:-35}
+        ANDROID_EMULATOR_TARGET: ${ANDROID_EMULATOR_TARGET:-aosp_atd}
+        ANDROID_EMULATOR_ARCH: ${ANDROID_EMULATOR_ARCH:-x86_64}
+    devices:
+      - "/dev/kvm:/dev/kvm"
+    volumes:
+      - ..:/workspace:cached
+      - gradle-cache:/root/.gradle
+    environment:
+      - AVD_NAME=human-tracks-api35
+    command: sleep infinity
+
 volumes:
   go-mod-cache:
   gradle-cache:

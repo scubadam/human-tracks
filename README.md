@@ -152,6 +152,7 @@ All local builds, DevContainers, and GitHub Actions CI jobs share the exact same
 | **Full-Stack (default)** | `.devcontainer/devcontainer.json` | Go 1.27, JDK 21, Android SDK 37.2, Node 22, Helm 3.17 + `mock-ecosystem` |
 | **Backend** | `.devcontainer/backend/devcontainer.json` | Go 1.27, Node 22, Helm 3.17 + `mock-ecosystem` |
 | **Android** | `.devcontainer/android/devcontainer.json` | JDK 21, Android SDK 37.2 + `mock-ecosystem` |
+| **Android Emulator** | `.devcontainer/android-emulator/devcontainer.json` | JDK 21, Android SDK 37.2, headless API 35 `aosp_atd` AVD (`/dev/kvm`) |
 
 ### Built-In `mock-ecosystem` Service
 
@@ -171,6 +172,7 @@ Every DevContainer starts [`cmd/mock-ecosystem`](cmd/mock-ecosystem/main.go), a 
 ./scripts/ci-run.sh backend
 ./scripts/ci-run.sh integration
 ./scripts/ci-run.sh android
+./scripts/ci-run.sh android-emulator
 ```
 
 To run the exact CI Compose stack locally:
