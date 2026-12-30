@@ -19,6 +19,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.scubadam.humantracks.data.HumanTracksDatabase
+import io.github.scubadam.humantracks.data.PreferencesStore
 import io.github.scubadam.humantracks.engine.DetectionMode
 import io.github.scubadam.humantracks.engine.FeedEntry
 import io.github.scubadam.humantracks.engine.FeedKind
@@ -34,6 +35,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -181,15 +183,8 @@ class RealPlaybackFlowInstrumentedTest {
     @Test
     fun fullEndToEndPlaybackSkipCircuitBreakerCacheAndUiFlow() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
-        val container = AppContainer.initForTest(
-            context = ctx,
-            mbBaseUrl = server.url("/").toString(),
-            mbMinGapMs = 0L,
-            mbRetryBaseDelayMs = 0L,
-            mbMaxRetryAttempts = 1,
-            enricherRetryDelaysMs = listOf(10L, 10L)
-        )
-        container.updatePolicy(
+        // Persist autoSyncEnabled=false before AppContainer init so JobScheduler never runs a live GitHub feed sync over the seeded test DB.
+        PreferencesStore(ctx).savePolicy(
             PolicyConfig(
                 mode = DetectionMode.CONSERVATIVE,
                 skipAction = SkipAction.SKIP_ONLY,
@@ -198,17 +193,27 @@ class RealPlaybackFlowInstrumentedTest {
                 minFeedScore = 6,
                 skipDedupSeconds = 15,
                 maxConsecutiveSkips = 3,
-                cooldownSeconds = 60
+                cooldownSeconds = 60,
+                autoSyncEnabled = false
             )
+        )
+        val container = AppContainer.initForTest(
+            context = ctx,
+            mbBaseUrl = server.url("/").toString(),
+            mbMinGapMs = 0L,
+            mbRetryBaseDelayMs = 0L,
+            mbMaxRetryAttempts = 1,
+            enricherRetryDelaysMs = listOf(10L, 10L)
         )
         container.setFeedCacheEntriesForTest(
             mapOf(
-                "mankidev-aimusic" to listOf(
-                    FeedEntry("mankidev-aimusic", name = "The Velvet Sundown", score = 10),
-                    FeedEntry("mankidev-aimusic", name = "Breaking Rust", score = 10)
+                "soul-over-ai" to listOf(
+                    FeedEntry("soul-over-ai", name = "The Velvet Sundown", score = 10),
+                    FeedEntry("soul-over-ai", name = "Breaking Rust", score = 10)
                 )
             )
         )
+        assertNotNull(container.db.lookupArtist(FeedKind.AI_BLOCKLIST, "The Velvet Sundown", 6, emptySet()))
 
         scenario = ActivityScenario.launch(MainActivity::class.java)
         composeRule.onNodeWithText("human-tracks").assertIsDisplayed()
