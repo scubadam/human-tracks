@@ -131,11 +131,11 @@ run_android_emulator() {
   export ANDROID_SDK_ROOT="$ah"
   export PATH="${JAVA_HOME}/bin:${ANDROID_HOME}/emulator:${ANDROID_HOME}/platform-tools:${ANDROID_HOME}/cmdline-tools/latest/bin:${PATH}"
 
-  local emu_pid=""
+  EMU_PID=""
   cleanup_emulator() {
-    if [[ -n "$emu_pid" ]] && kill -0 "$emu_pid" 2>/dev/null; then
-      adb emu kill >/dev/null 2>&1 || kill "$emu_pid" >/dev/null 2>&1 || true
-      wait "$emu_pid" >/dev/null 2>&1 || true
+    if [[ -n "${EMU_PID:-}" ]] && kill -0 "${EMU_PID}" 2>/dev/null; then
+      adb emu kill >/dev/null 2>&1 || kill "${EMU_PID}" >/dev/null 2>&1 || true
+      wait "${EMU_PID}" >/dev/null 2>&1 || true
     fi
   }
   trap cleanup_emulator EXIT
@@ -150,7 +150,7 @@ run_android_emulator() {
     local avd="${AVD_NAME:-human-tracks-api35}"
     echo "Starting headless emulator AVD=${avd}..."
     emulator -avd "$avd" -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -wipe-data >/tmp/human-tracks-emulator.log 2>&1 &
-    emu_pid=$!
+    EMU_PID=$!
 
     adb wait-for-device
     local deadline=$((SECONDS + 180))
