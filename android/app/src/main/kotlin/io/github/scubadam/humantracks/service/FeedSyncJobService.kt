@@ -20,7 +20,11 @@ object FeedSyncScheduler {
     const val SYNC_JOB_ID = 2401
     const val SYNC_INTERVAL_MS = 24L * 60L * 60L * 1000L
 
+    @Volatile
+    internal var suppressScheduleForTest: Boolean = false
+
     fun syncSchedule(context: Context, policy: PolicyConfig) {
+        if (suppressScheduleForTest) return
         val scheduler = runCatching { context.getSystemService(JobScheduler::class.java) }
             .onFailure { Log.w(TAG, "Unable to obtain JobScheduler", it) }
             .getOrNull() ?: return

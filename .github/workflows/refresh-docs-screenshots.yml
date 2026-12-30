@@ -1,0 +1,196 @@
+name: Refresh Docs Screenshots
+
+on:
+  workflow_dispatch:
+    inputs:
+      open_pr:
+        description: 'Open a PR updating docs/images/screenshots/'
+        type: boolean
+        required: false
+        default: true
+  pull_request:
+    branches: [main]
+    paths:
+      - 'android/app/src/androidTest/kotlin/io/github/scubadam/humantracks/DocScreenshotInstrumentedTest.kt'
+      - 'scripts/capture-web-screenshots.mjs'
+      - 'scripts/optimize-screenshots.py'
+      - 'scripts/ci-run.sh'
+      - '.github/workflows/refresh-docs-screenshots.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  android-screenshots:
+    name: Android Emulator Doc Screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Enable KVM Group Permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Load Emulator Config from .devcontainer/.env
+        id: env
+        run: |
+          set -a
+          source .devcontainer/.env
+          set +a
+          echo "ANDROID_EMULATOR_API=${ANDROID_EMULATOR_API}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_EMULATOR_TARGET=${ANDROID_EMULATOR_TARGET}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_EMULATOR_ARCH=${ANDROID_EMULATOR_ARCH}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache AVD Snapshot
+        uses: actions/cache@v5
+        with:
+          path: ~/.android/avd
+          key: avd-${{ steps.env.outputs.ANDROID_EMULATOR_API }}-${{ steps.env.outputs.ANDROID_EMULATOR_TARGET }}-${{ steps.env.outputs.ANDROID_EMULATOR_ARCH }}
+
+      - name: Run DocScreenshotInstrumentedTest & Pull PNGs
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ steps.env.outputs.ANDROID_EMULATOR_API }}
+          target: ${{ steps.env.outputs.ANDROID_EMULATOR_TARGET }}
+          arch: ${{ steps.env.outputs.ANDROID_EMULATOR_ARCH }}
+          profile: pixel_6
+          disable-animations: true
+          force-avd-creation: false
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: ANDROID_SCREENSHOTS_OUT=raw-screenshots ./scripts/ci-run.sh android-screenshots
+
+      - name: Upload Raw Android Screenshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: raw-android-screenshots
+          path: raw-screenshots/*.png
+          if-no-files-found: error
+          retention-days: 7
+
+  web-screenshots:
+    name: Web UI Doc Screenshots
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+
+      - name: Verify Chrome Binary
+        run: which google-chrome chromium chromium-browser
+
+      - name: Capture Web UI Screenshots
+        env:
+          WEB_SCREENSHOTS_OUT: raw-screenshots
+        run: ./scripts/ci-run.sh web-screenshots
+
+      - name: Upload Raw Web Screenshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: raw-web-screenshots
+          path: raw-screenshots/*.png
+          if-no-files-found: error
+          retention-days: 7
+
+  package-screenshots:
+    name: Optimize & Package Screenshots
+    needs: [android-screenshots, web-screenshots]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Download Raw Android Screenshots
+        uses: actions/download-artifact@v5
+        with:
+          name: raw-android-screenshots
+          path: raw-all
+
+      - name: Download Raw Web Screenshots
+        uses: actions/download-artifact@v5
+        with:
+          name: raw-web-screenshots
+          path: raw-all
+
+      - name: Set up Python & Pillow
+        run: python3 -c "import PIL" 2>/dev/null || pip install --quiet pillow
+
+      - name: Optimize & Validate All 8 Screenshots
+        run: python3 scripts/optimize-screenshots.py raw-all docs/images/screenshots --require-all
+
+      - name: Upload Combined Screenshots Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: docs-screenshots
+          path: docs/images/screenshots/*.png
+          if-no-files-found: error
+          retention-days: 14
+
+  open-pr:
+    name: Open Screenshot Refresh PR
+    needs: [package-screenshots]
+    if: github.event_name == 'workflow_dispatch' && inputs.open_pr == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Download Optimized Screenshots
+        uses: actions/download-artifact@v5
+        with:
+          name: docs-screenshots
+          path: docs/images/screenshots
+
+      - name: Create PR If Screenshots Changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: docs/refresh-screenshots-${{ github.run_id }}
+        run: |
+          if [[ -z "$(git status --porcelain docs/images/screenshots/)" ]]; then
+            echo "Screenshots are already up to date; skipping PR."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${BRANCH}"
+          git add docs/images/screenshots/
+          git commit -m "docs(screenshots): refresh automated Android and Web UI screenshots"
+          git push origin "${BRANCH}"
+          if ! gh pr create \
+            --base main \
+            --head "${BRANCH}" \
+            --title "docs: refresh automated screenshots" \
+            --body "Automatically generated by the Refresh Docs Screenshots workflow (run #${{ github.run_id }}) using deterministic mock data (zero PII)."; then
+            echo "NOTE: Could not create PR automatically. Ensure 'Allow GitHub Actions to create and approve pull requests' is enabled in repository Settings -> Actions -> General. Screenshots remain available in the docs-screenshots artifact."
+            exit 0
+          fi

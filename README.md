@@ -61,6 +61,36 @@ flowchart LR
     SRV --> YTMETA
 ```
 
+### How Track Verification Works (Verdict Flow)
+
+Every track passes through the same deterministic precedence order on Android and the self-hosted Go server:
+
+```mermaid
+flowchart TD
+    START(["Track Metadata Event"]) --> ALLOW["User Allowlist / Verified-Human Feeds"]
+    ALLOW -- "Match" --> V_ALLOW_1(["ALLOW (user_allowlist / community_allowlist_feed)"])
+    ALLOW -- "No match" --> BLOCK["User Blocklist"]
+    BLOCK -- "Match" --> V_SKIP_1(["SKIP (user_blocklist)"])
+    BLOCK -- "No match" --> SRV["Optional Self-Hosted Server (/api/v1/check)"]
+    SRV -- "Reachable" --> V_SRV(["Server Verdict (caches verified humans locally)"])
+    SRV -- "Blank / Offline" --> DISC["AI Disclosure Pattern Check (RE2)"]
+    DISC -- "Match" --> V_SKIP_2(["SKIP (ai_disclosure_tag)"])
+    DISC -- "No match" --> CHAN["Exact Channel ID Blocklist"]
+    CHAN -- "Match" --> V_SKIP_3(["SKIP (community_blocklist_channel)"])
+    CHAN -- "No match" --> V_CACHE["Permanent verified_humans SQLite Cache"]
+    V_CACHE -- "All artists cached" --> V_ALLOW_2(["ALLOW (verified_human_cached)"])
+    V_CACHE -- "Cache miss" --> ARTIST["Community AI Blocklist Artist Name"]
+    ARTIST -- "Match" --> HOM["Homonym Guard: pre-2023 and non-AI on MusicBrainz?"]
+    HOM -- "Yes" --> V_ALLOW_3(["Cache & ALLOW (protected_human_homonym)"])
+    HOM -- "No / Disabled" --> V_SKIP_4(["SKIP (community_blocklist_artist)"])
+    ARTIST -- "No match" --> MODE{"Detection Mode"}
+    MODE -- "blocklist_only" --> V_ALLOW_4(["ALLOW (blocklist_only_allow_unlisted)"])
+    MODE -- "conservative" --> V_ALLOW_5(["ALLOW immediately + async background MusicBrainz enrich"])
+    MODE -- "strict" --> MB_SYNC["MusicBrainz Check (pre-2023 or trusted music/touring links, non-AI)"]
+    MB_SYNC -- "Verified" --> V_ALLOW_6(["Cache & ALLOW (verified_human_footprint)"])
+    MB_SYNC -- "Unverified / AI-tagged" --> V_SKIP_5(["SKIP (strict_unverified_artist)"])
+```
+
 ---
 
 ## Key Features
@@ -79,6 +109,30 @@ flowchart LR
   - **Loop protection (`SkipGuard`)**: per-device track deduplication and rapid consecutive-skip circuit breaker.
   - Real-time community feed sync (`mankidev/aimusic-blocklist`, `xoundbyte/soul-over-ai`, `Override92/AiSList`), plus custom feed URLs, user allow/block artists, channel IDs (`UC...`), `@handles`, and regex patterns.
   - Optional pluggable **webhook classifier** (`WEBHOOK_VERDICT_URL`) if you want to connect your own local LLM or script.
+
+---
+
+## Screenshots
+
+Screenshots automatically adapt to your GitHub light or dark theme.
+
+### Android Sidecar (Phone & Android Auto)
+
+| Dashboard | Lists & Feeds | Policy & Server |
+| :---: | :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screenshots/android-dashboard-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/screenshots/android-dashboard-light.png"><img src="docs/images/screenshots/android-dashboard-dark.png" width="250" alt="Android Dashboard"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screenshots/android-lists-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/screenshots/android-lists-light.png"><img src="docs/images/screenshots/android-lists-dark.png" width="250" alt="Android Lists and Feeds"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/screenshots/android-policy-dark.png"><source media="(prefers-color-scheme: light)" srcset="docs/images/screenshots/android-policy-light.png"><img src="docs/images/screenshots/android-policy-dark.png" width="250" alt="Android Policy and Server"></picture> |
+
+### Self-Hosted Web UI (Google Home Cast & Home Assistant)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/screenshots/web-dashboard-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/screenshots/web-dashboard-light.png">
+    <img src="docs/images/screenshots/web-dashboard-dark.png" width="820" alt="Self-Hosted Web UI Dashboard">
+  </picture>
+</p>
+
+> *Generated deterministically from automated tests using mock data (zero PII) via the `Refresh Docs Screenshots` workflow (`./scripts/ci-run.sh android-screenshots` and `./scripts/ci-run.sh web-screenshots`).*
 
 ---
 
@@ -173,6 +227,8 @@ Every DevContainer starts [`cmd/mock-ecosystem`](cmd/mock-ecosystem/main.go), a 
 ./scripts/ci-run.sh integration
 ./scripts/ci-run.sh android
 ./scripts/ci-run.sh android-emulator
+./scripts/ci-run.sh android-screenshots
+./scripts/ci-run.sh web-screenshots
 ```
 
 To run the exact CI Compose stack locally:

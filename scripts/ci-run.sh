@@ -177,6 +177,57 @@ run_android_emulator() {
   (cd android && ./gradlew --no-daemon connectedDebugAndroidTest)
 }
 
+run_android_screenshots() {
+  echo "=== [android-screenshots] Capture Android doc screenshots via am instrument ==="
+  local jh ah
+  jh="$(detect_java_home)"
+  if [[ -z "$jh" ]]; then
+    echo "FAIL: No JDK containing bin/javac found."
+    exit 1
+  fi
+  ah="$(detect_android_home)"
+  if [[ -z "$ah" ]]; then
+    echo "FAIL: No Android SDK directory found."
+    exit 1
+  fi
+  export JAVA_HOME="$jh"
+  export ANDROID_HOME="$ah"
+  export ANDROID_SDK_ROOT="$ah"
+  export PATH="${JAVA_HOME}/bin:${ANDROID_HOME}/platform-tools:${PATH}"
+
+  local connected
+  connected="$(adb devices | awk 'NR>1 && $2=="device" {print $1}' | head -n 1 || true)"
+  if [[ -z "$connected" ]]; then
+    echo "FAIL: No connected Android device/emulator found."
+    exit 1
+  fi
+
+  local out_dir="${ANDROID_SCREENSHOTS_OUT:-build/doc-screenshots-android}"
+  (cd android && ./gradlew --no-daemon installDebug installDebugAndroidTest)
+  local instr_out
+  instr_out="$(adb shell am instrument -w -e class io.github.scubadam.humantracks.DocScreenshotInstrumentedTest io.github.scubadam.humantracks.test/androidx.test.runner.AndroidJUnitRunner)"
+  printf '%s\n' "${instr_out}"
+  if ! printf '%s\n' "${instr_out}" | grep -q "OK (1 test)"; then
+    echo "FAIL: DocScreenshotInstrumentedTest did not report OK (1 test)"
+    exit 1
+  fi
+  rm -rf "${out_dir}" && mkdir -p "${out_dir}"
+  adb pull /sdcard/Android/data/io.github.scubadam.humantracks/files/doc-screenshots/. "${out_dir}/"
+  ls -la "${out_dir}/"
+}
+
+run_web_screenshots() {
+  echo "=== [web-screenshots] Capture Web UI screenshots via mock-ecosystem & headless Chrome ==="
+  local pw_dir="${PLAYWRIGHT_DIR:-/tmp/ht-playwright}"
+  local out_dir="${WEB_SCREENSHOTS_OUT:-build/doc-screenshots-web}"
+  if [[ ! -d "${pw_dir}/node_modules/playwright-core" ]]; then
+    mkdir -p "${pw_dir}"
+    npm --prefix "${pw_dir}" install --no-save playwright-core@1.51.0
+  fi
+  PLAYWRIGHT_MODULE_DIR="${pw_dir}/node_modules/playwright-core" \
+    node scripts/capture-web-screenshots.mjs --out-dir "${out_dir}"
+}
+
 run_live_canary_go() {
   echo "=== [live-canary-go] Live community feeds & MusicBrainz contract canary (Go) ==="
   go test -tags=live -count=1 -v -timeout 5m ./tests -run TestLiveUpstreamCanary
@@ -219,11 +270,17 @@ case "$TASK" in
   android-emulator)
     run_android_emulator
     ;;
+  android-screenshots)
+    run_android_screenshots
+    ;;
   live-canary-go)
     run_live_canary_go
     ;;
   live-canary-android)
     run_live_canary_android
+    ;;
+  web-screenshots)
+    run_web_screenshots
     ;;
   live-canary)
     run_live_canary_go
@@ -236,7 +293,7 @@ case "$TASK" in
     run_android
     ;;
   *)
-    echo "Usage: $0 {hygiene|backend|integration|android|android-emulator|live-canary|live-canary-go|live-canary-android|all}"
+    echo "Usage: $0 {hygiene|backend|integration|android|android-emulator|android-screenshots|web-screenshots|live-canary|live-canary-go|live-canary-android|all}"
     exit 2
     ;;
 esac

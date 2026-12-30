@@ -469,7 +469,9 @@ func newHTTPHandler(st *mockState) http.Handler {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`[
 			{"id": "synthetic-choir", "name": "Synthetic Choir", "removed": false, "youtube": "UCAI000000000000000003"},
-			{"id": "cleared-human", "name": "Cleared Human Band", "removed": true, "youtube": "UCAI000000000000000005"}
+			{"id": "cleared-human", "name": "Cleared Human Band", "removed": true, "youtube": "UCAI000000000000000005"},
+			{"id": "the-velvet-sundown", "name": "The Velvet Sundown", "removed": false, "youtube": "UCAI000000000000000010"},
+			{"id": "breaking-rust", "name": "Breaking Rust", "removed": false, "youtube": "UCAI000000000000000011"}
 		]`))
 	})
 	mux.HandleFunc("GET /feeds/aislist.txt", func(w http.ResponseWriter, _ *http.Request) {
@@ -486,17 +488,30 @@ func newHTTPHandler(st *mockState) http.Handler {
 			_, _ = w.Write([]byte(`{"artists":[{"id":"mbid-glass-harbor","name":"Glass Harbor","score":100,"life-span":{"begin":"2015-01-01"}}]}`))
 		case strings.Contains(q, "established quartet"):
 			_, _ = w.Write([]byte(`{"artists":[{"id":"mbid-quartet","name":"Established Quartet","score":100,"life-span":{"begin":"2008-04-01"}}]}`))
+		case strings.Contains(q, "portishead"):
+			_, _ = w.Write([]byte(`{"artists":[{"id":"mbid-portishead","name":"Portishead","type":"Group","score":100,"life-span":{"begin":"1991"}}]}`))
+		case strings.Contains(q, "katseye"):
+			_, _ = w.Write([]byte(`{"artists":[{"id":"mbid-katseye","name":"KATSEYE","type":"Group","score":100,"life-span":{"begin":"2023-11-18"}}]}`))
+		case strings.Contains(q, "the velvet sundown"):
+			_, _ = w.Write([]byte(`{"artists":[{"id":"mbid-velvet-sundown","name":"The Velvet Sundown","type":"Other","score":100,"tags":[{"count":7,"name":"ai"},{"count":5,"name":"ai generated"}]}]}`))
 		default:
 			_, _ = w.Write([]byte(`{"artists":[]}`))
 		}
 	})
 	mux.HandleFunc("GET /ws/2/artist/{mbid}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.PathValue("mbid") == "mbid-glass-harbor" {
+		switch r.PathValue("mbid") {
+		case "mbid-glass-harbor":
 			_, _ = w.Write([]byte(`{"relations":[{"url":{"resource":"https://glassharbor.bandcamp.com"}}]}`))
-			return
+		case "mbid-portishead":
+			_, _ = w.Write([]byte(`{"tags":[{"count":17,"name":"trip hop"}],"relations":[{"url":{"resource":"https://www.discogs.com/artist/2774"}}]}`))
+		case "mbid-katseye":
+			_, _ = w.Write([]byte(`{"tags":[{"count":5,"name":"pop"}],"relations":[{"url":{"resource":"https://www.discogs.com/artist/14911211"}},{"url":{"resource":"https://www.setlist.fm/setlists/katseye-2be62482.html"}}]}`))
+		case "mbid-velvet-sundown":
+			_, _ = w.Write([]byte(`{"tags":[{"count":7,"name":"ai"},{"count":5,"name":"ai generated"}],"relations":[{"url":{"resource":"https://www.wikidata.org/wiki/Q135207113"}}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"relations":[]}`))
 		}
-		_, _ = w.Write([]byte(`{"relations":[]}`))
 	})
 	mux.HandleFunc("GET /ws/2/release-group", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
