@@ -33,7 +33,14 @@ import okhttp3.Request
 import java.net.URI
 import java.util.concurrent.TimeUnit
 
-class AppContainer private constructor(context: Context) {
+class AppContainer private constructor(
+    context: Context,
+    mbBaseUrl: String = "https://musicbrainz.org",
+    mbMinGapMs: Long = 1050L,
+    mbRetryBaseDelayMs: Long = 1500L,
+    mbMaxRetryAttempts: Int = 2,
+    enricherRetryDelaysMs: List<Long> = listOf(2_000L, 6_000L)
+) {
     private val appContext = context.applicationContext
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val store = PreferencesStore(appContext)
@@ -60,13 +67,20 @@ class AppContainer private constructor(context: Context) {
     private val _verifiedHumansCount = MutableStateFlow(0)
     val verifiedHumansCount: StateFlow<Int> = _verifiedHumansCount.asStateFlow()
 
-    private val mbClient = MusicBrainzClient(client = mbHttpClient)
+    private val mbClient = MusicBrainzClient(
+        baseUrl = mbBaseUrl,
+        minGapMs = mbMinGapMs,
+        client = mbHttpClient,
+        maxRetryAttempts = mbMaxRetryAttempts,
+        retryBaseDelayMs = mbRetryBaseDelayMs
+    )
     private val mbEnricher = MusicBrainzEnricher(
         musicBrainz = mbClient,
         verifiedHumanStore = verifiedHumanStore,
         verdictCacheStore = db.asVerdictCacheStore(),
         scope = appScope,
-        onVerifiedSaved = { refreshVerifiedHumansCount() }
+        onVerifiedSaved = { refreshVerifiedHumansCount() },
+        retryDelaysMs = enricherRetryDelaysMs
     )
 
     val engine = VerdictEngine(
@@ -450,6 +464,28 @@ class AppContainer private constructor(context: Context) {
         fun get(context: Context): AppContainer {
             return instance ?: synchronized(this) {
                 instance ?: AppContainer(context).also { instance = it }
+            }
+        }
+
+        internal fun initForTest(
+            context: Context,
+            mbBaseUrl: String,
+            mbMinGapMs: Long = 0L,
+            mbRetryBaseDelayMs: Long = 0L,
+            mbMaxRetryAttempts: Int = 2,
+            enricherRetryDelaysMs: List<Long> = listOf(10L, 10L)
+        ): AppContainer {
+            synchronized(this) {
+                instance?.appScope?.cancel()
+                instance?.db?.close()
+                return AppContainer(
+                    context = context,
+                    mbBaseUrl = mbBaseUrl,
+                    mbMinGapMs = mbMinGapMs,
+                    mbRetryBaseDelayMs = mbRetryBaseDelayMs,
+                    mbMaxRetryAttempts = mbMaxRetryAttempts,
+                    enricherRetryDelaysMs = enricherRetryDelaysMs
+                ).also { instance = it }
             }
         }
 

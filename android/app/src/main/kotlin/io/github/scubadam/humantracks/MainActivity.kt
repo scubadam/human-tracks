@@ -403,7 +403,7 @@ private fun ListsAndFeedsScreen(
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text("MusicBrainz Open Music Encyclopedia", fontWeight = FontWeight.Medium)
                             Text(
-                                "Verifies real pre-${policy.humanCutoffYear} discographies and Bandcamp / Discogs / Setlist.fm / Wikidata / Wikipedia profiles." +
+                                "Verifies real pre-${policy.humanCutoffYear} discographies and Bandcamp / Discogs / Setlist.fm / Songkick / Bandsintown profiles (ignores AI-tagged entries)." +
                                     if (policy.mode == DetectionMode.BLOCKLIST_ONLY) " (Inactive while mode is blocklist_only.)" else "",
                                 style = MaterialTheme.typography.bodySmall
                             )

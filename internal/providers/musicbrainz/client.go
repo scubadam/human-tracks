@@ -29,9 +29,11 @@ type HumanEvidence struct {
 }
 
 type Client struct {
-	baseURL    string
-	httpClient *http.Client
-	minGap     time.Duration
+	baseURL          string
+	httpClient       *http.Client
+	minGap           time.Duration
+	maxRetryAttempts int
+	retryBaseDelay   time.Duration
 
 	mu      sync.Mutex
 	lastReq time.Time
@@ -45,10 +47,22 @@ func NewClient(baseURL string, timeout time.Duration, minGap time.Duration) *Cli
 		timeout = 2500 * time.Millisecond
 	}
 	return &Client{
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		httpClient: &http.Client{Timeout: timeout},
-		minGap:     minGap,
+		baseURL:          strings.TrimRight(baseURL, "/"),
+		httpClient:       &http.Client{Timeout: timeout},
+		minGap:           minGap,
+		maxRetryAttempts: 2,
+		retryBaseDelay:   1500 * time.Millisecond,
 	}
+}
+
+func (c *Client) SetRetryConfig(maxAttempts int, baseDelay time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	c.maxRetryAttempts = maxAttempts
+	c.retryBaseDelay = baseDelay
 }
 
 func (c *Client) waitRateLimit(ctx context.Context) error {
@@ -252,24 +266,71 @@ func isTrustedHumanHost(rawURL string) bool {
 }
 
 func (c *Client) getJSON(ctx context.Context, path string, out any) error {
-	if err := c.waitRateLimit(ctx); err != nil {
-		return err
+	c.mu.Lock()
+	attempts := c.maxRetryAttempts
+	baseDelay := c.retryBaseDelay
+	c.mu.Unlock()
+	if attempts < 1 {
+		attempts = 1
 	}
+
+	var lastErr error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err := c.waitRateLimit(ctx); err != nil {
+			return err
+		}
+		retryWait, retryable, err := c.doGetJSONOnce(ctx, path, out, attempt, baseDelay)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retryable || attempt >= attempts {
+			return err
+		}
+		if retryWait > 0 {
+			timer := time.NewTimer(retryWait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return lastErr
+}
+
+func (c *Client) doGetJSONOnce(ctx context.Context, path string, out any, attempt int, baseDelay time.Duration) (time.Duration, bool, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	req.Header.Set("User-Agent", defaultUserAgent)
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("musicbrainz HTTP %d", resp.StatusCode)
+
+	if resp.StatusCode == http.StatusOK {
+		return 0, false, json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(out)
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, maxResponseBytes)).Decode(out)
+	if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests {
+		var wait time.Duration
+		if baseDelay > 0 {
+			if sec, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("Retry-After")), 10, 64); err == nil && sec > 0 {
+				if sec > 5 {
+					sec = 5
+				}
+				wait = time.Duration(sec) * time.Second
+			} else {
+				wait = baseDelay * time.Duration(attempt)
+			}
+		}
+		return wait, true, fmt.Errorf("musicbrainz HTTP %d", resp.StatusCode)
+	}
+	return 0, false, fmt.Errorf("musicbrainz HTTP %d", resp.StatusCode)
 }
 
 func parseYear(date string) int {

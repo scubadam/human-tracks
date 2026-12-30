@@ -156,3 +156,50 @@ func TestLookupArtistDetectsAITagsDisambiguationAndPrefersHumanHomonym(t *testin
 		t.Fatalf("unexpected Solaris evidence: %+v err=%v", ev, err)
 	}
 }
+
+func TestLookupArtistRetries503And429AndFailsFastOn404(t *testing.T) {
+	var busyReqs, rateReqs, missingReqs int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.RawQuery
+		switch {
+		case strings.Contains(q, "Busy+Band"):
+			busyReqs++
+			if busyReqs == 1 {
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte(`{"artists":[{"id":"mb-busy","name":"Busy Band","score":100,"life-span":{"begin":"2010"}}]}`))
+		case strings.Contains(q, "Rate+Band"):
+			rateReqs++
+			if rateReqs == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			_, _ = w.Write([]byte(`{"artists":[{"id":"mb-rate","name":"Rate Band","score":100,"life-span":{"begin":"2011"}}]}`))
+		case strings.Contains(q, "Missing+Band"):
+			missingReqs++
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			_, _ = w.Write([]byte(`{"relations":[]}`))
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, 2*time.Second, 0)
+	c.SetRetryConfig(2, 0)
+
+	ev, err := c.LookupArtist(context.Background(), "Busy Band")
+	if err != nil || !ev.Found || ev.EarliestYear != 2010 || busyReqs != 2 {
+		t.Fatalf("503 retry failed: ev=%+v err=%v busyReqs=%d", ev, err, busyReqs)
+	}
+
+	ev, err = c.LookupArtist(context.Background(), "Rate Band")
+	if err != nil || !ev.Found || ev.EarliestYear != 2011 || rateReqs != 2 {
+		t.Fatalf("429 retry failed: ev=%+v err=%v rateReqs=%d", ev, err, rateReqs)
+	}
+
+	if _, err = c.LookupArtist(context.Background(), "Missing Band"); err == nil || missingReqs != 1 {
+		t.Fatalf("expected immediate 404 failure without retry, err=%v missingReqs=%d", err, missingReqs)
+	}
+}

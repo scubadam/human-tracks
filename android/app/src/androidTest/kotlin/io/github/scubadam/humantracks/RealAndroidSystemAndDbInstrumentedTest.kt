@@ -4,6 +4,7 @@ import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.net.NetworkCapabilities
 import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -245,6 +246,59 @@ class RealAndroidSystemAndDbInstrumentedTest {
         } finally {
             feedsFile.delete()
             historyFile.delete()
+        }
+    }
+
+    @Test
+    fun realAndroidSqliteV2ToV3PurgesStalePostCutoffVerifiedHumans() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        val upgradeDbName = "inst_test_upgrade_v2_to_v3.db"
+        ctx.deleteDatabase(upgradeDbName)
+        val dbFile = ctx.getDatabasePath(upgradeDbName)
+        dbFile.parentFile?.mkdirs()
+        val rawV2 = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            rawV2.execSQL(
+                "CREATE TABLE feed_sources (feed_id TEXT PRIMARY KEY, kind TEXT NOT NULL, artist_count INTEGER NOT NULL, channel_count INTEGER NOT NULL, last_sync_ms INTEGER NOT NULL)"
+            )
+            rawV2.execSQL(
+                "CREATE TABLE feed_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, feed_id TEXT NOT NULL, kind TEXT NOT NULL, artist_key TEXT NOT NULL, channel_key TEXT NOT NULL, handle_key TEXT NOT NULL, name TEXT NOT NULL, channel_id TEXT NOT NULL, handle TEXT NOT NULL, score INTEGER NOT NULL)"
+            )
+            rawV2.execSQL(
+                "CREATE TABLE verdict_cache (namespace TEXT NOT NULL, cache_key TEXT NOT NULL, verdict_json TEXT NOT NULL, cached_at_ms INTEGER NOT NULL, PRIMARY KEY (namespace, cache_key))"
+            )
+            rawV2.execSQL(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL, package_name TEXT NOT NULL, artist TEXT NOT NULL, title TEXT NOT NULL, verdict TEXT NOT NULL, matched_rule TEXT NOT NULL, skipped INTEGER NOT NULL)"
+            )
+            rawV2.execSQL(
+                "CREATE TABLE verified_humans (artist_key TEXT PRIMARY KEY, artist_name TEXT NOT NULL, mbid TEXT NOT NULL, earliest_year INTEGER NOT NULL, has_human_links INTEGER NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL, verified_at_ms INTEGER NOT NULL)"
+            )
+            rawV2.execSQL("INSERT INTO verified_humans VALUES ('portishead', 'Portishead', 'mb-p', 1991, 0, 'musicbrainz', 'since 1991', 1000)")
+            rawV2.execSQL("INSERT INTO verified_humans VALUES ('undated wiki', 'Undated Wiki', 'mb-u', 0, 1, 'musicbrainz', 'wiki', 2000)")
+            rawV2.execSQL("INSERT INTO verified_humans VALUES ('post cutoff', 'Post Cutoff', 'mb-x', 2025, 1, 'musicbrainz', 'wiki', 3000)")
+            rawV2.execSQL("INSERT INTO verified_humans VALUES ('remote human', 'Remote Human', '', 0, 0, 'remote_server', 'remote', 4000)")
+            rawV2.execSQL("INSERT INTO verdict_cache VALUES ('homonym', '2023|stale', '{}', 5000)")
+            rawV2.version = 2
+        } finally {
+            rawV2.close()
+        }
+
+        val upgraded = HumanTracksDatabase(ctx, upgradeDbName)
+        try {
+            assertEquals(3, upgraded.readableDatabase.version)
+            val verified = upgraded.asVerifiedHumanStore()
+            assertEquals(2, verified.count())
+            assertNotNull(verified.get("portishead"))
+            assertNotNull(verified.get("remote human"))
+            assertNull(verified.get("undated wiki"))
+            assertNull(verified.get("post cutoff"))
+            val cacheCount = upgraded.readableDatabase.rawQuery("SELECT COUNT(*) FROM verdict_cache", null).use { cur ->
+                if (cur.moveToFirst()) cur.getInt(0) else -1
+            }
+            assertEquals(0, cacheCount)
+        } finally {
+            upgraded.close()
+            ctx.deleteDatabase(upgradeDbName)
         }
     }
 
