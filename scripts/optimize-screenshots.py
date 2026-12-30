@@ -20,16 +20,8 @@ EXPECTED_FILES = [
 
 
 def has_multiple_colors(img: Image.Image) -> bool:
-    rgb = img.convert("RGB")
-    colors = set()
-    for gx in range(1, 5):
-        for gy in range(1, 6):
-            x = (rgb.width * gx) // 5
-            y = (rgb.height * gy) // 6
-            colors.add(rgb.getpixel((x, y)))
-            if len(colors) >= 2:
-                return True
-    return False
+    extrema = img.convert("RGB").getextrema()
+    return any(lo < hi for lo, hi in extrema)
 
 
 def optimize_one(src: Path, dst: Path) -> None:
