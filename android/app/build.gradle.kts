@@ -13,8 +13,8 @@ android {
         applicationId = "io.github.scubadam.humantracks"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.4.2-rc.2"
+        versionCode = 8
+        versionName = "0.4.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

@@ -292,7 +292,7 @@ class AppContainer private constructor(
             runCatching {
                 val req = Request.Builder()
                     .url(desc.url)
-                    .header("User-Agent", "HumanTracks-Android/0.4.2-rc.2 (+https://github.com/scubadam/human-tracks)")
+                    .header("User-Agent", "HumanTracks-Android/0.4.2 (+https://github.com/scubadam/human-tracks)")
                     .build()
                 httpClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) error("HTTP ${resp.code}")

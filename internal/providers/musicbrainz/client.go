@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	defaultUserAgent = "HumanTracks/0.4.1 (+https://github.com/scubadam/human-tracks)"
+	defaultUserAgent = "HumanTracks/0.4.2 (+https://github.com/scubadam/human-tracks)"
 	maxResponseBytes = 4 << 20
 )
 
