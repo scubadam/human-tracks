@@ -30,6 +30,7 @@ class HumanTracksDatabase(
     )
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val writeLock = Any()
 
     init {
         setWriteAheadLoggingEnabled(true)
@@ -53,6 +54,11 @@ class HumanTracksDatabase(
             db.rawQuery("PRAGMA cache_size = -2000", null).use { it.moveToFirst() }
         }.onFailure {
             Log.w(TAG, "Unable to set PRAGMA cache_size", it)
+        }
+        runCatching {
+            db.rawQuery("PRAGMA busy_timeout = 5000", null).use { it.moveToFirst() }
+        }.onFailure {
+            Log.w(TAG, "Unable to set PRAGMA busy_timeout", it)
         }
     }
 
@@ -158,7 +164,7 @@ class HumanTracksDatabase(
         }
     }
 
-    fun replaceFeed(feedId: String, kind: FeedKind, entries: List<FeedEntry>, syncedAtMs: Long) {
+    fun replaceFeed(feedId: String, kind: FeedKind, entries: List<FeedEntry>, syncedAtMs: Long) = synchronized(writeLock) {
         val db = writableDatabase
         val artists = HashSet<String>()
         val channels = HashSet<String>()
@@ -212,7 +218,7 @@ class HumanTracksDatabase(
         }
     }
 
-    fun deleteFeed(feedId: String) {
+    fun deleteFeed(feedId: String) = synchronized(writeLock) {
         val db = writableDatabase
         db.beginTransactionNonExclusive()
         try {
@@ -224,7 +230,7 @@ class HumanTracksDatabase(
         }
     }
 
-    fun clearAllFeeds() {
+    fun clearAllFeeds() = synchronized(writeLock) {
         val db = writableDatabase
         db.beginTransactionNonExclusive()
         try {
@@ -378,27 +384,31 @@ class HumanTracksDatabase(
 
             override fun put(namespace: String, key: String, result: VerdictResult, nowMs: Long, ttlMs: Long) {
                 if (key.isEmpty()) return
-                val db = writableDatabase
-                val cutoff = nowMs - ttlMs
-                val payload = json.encodeToString(result)
-                db.beginTransactionNonExclusive()
-                try {
-                    db.execSQL("DELETE FROM verdict_cache WHERE cached_at_ms < ?", arrayOf(cutoff))
-                    db.execSQL(
-                        """
-                        INSERT OR REPLACE INTO verdict_cache (namespace, cache_key, verdict_json, cached_at_ms)
-                        VALUES (?, ?, ?, ?)
-                        """.trimIndent(),
-                        arrayOf<Any>(namespace, key, payload, nowMs)
-                    )
-                    db.setTransactionSuccessful()
-                } finally {
-                    db.endTransaction()
+                synchronized(writeLock) {
+                    val db = writableDatabase
+                    val cutoff = nowMs - ttlMs
+                    val payload = json.encodeToString(result)
+                    db.beginTransactionNonExclusive()
+                    try {
+                        db.execSQL("DELETE FROM verdict_cache WHERE cached_at_ms < ?", arrayOf(cutoff))
+                        db.execSQL(
+                            """
+                            INSERT OR REPLACE INTO verdict_cache (namespace, cache_key, verdict_json, cached_at_ms)
+                            VALUES (?, ?, ?, ?)
+                            """.trimIndent(),
+                            arrayOf<Any>(namespace, key, payload, nowMs)
+                        )
+                        db.setTransactionSuccessful()
+                    } finally {
+                        db.endTransaction()
+                    }
                 }
             }
 
             override fun clear() {
-                writableDatabase.execSQL("DELETE FROM verdict_cache")
+                synchronized(writeLock) {
+                    writableDatabase.execSQL("DELETE FROM verdict_cache")
+                }
             }
         }
     }
@@ -431,23 +441,25 @@ class HumanTracksDatabase(
 
             override fun put(record: VerifiedHumanRecord) {
                 if (record.artistKey.isEmpty()) return
-                writableDatabase.execSQL(
-                    """
-                    INSERT OR REPLACE INTO verified_humans
-                        (artist_key, artist_name, mbid, earliest_year, has_human_links, source, reason, verified_at_ms)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """.trimIndent(),
-                    arrayOf<Any>(
-                        record.artistKey,
-                        record.artistName,
-                        record.mbid,
-                        record.earliestYear,
-                        if (record.hasHumanLinks) 1 else 0,
-                        record.source,
-                        record.reason,
-                        record.verifiedAtMs
+                synchronized(writeLock) {
+                    writableDatabase.execSQL(
+                        """
+                        INSERT OR REPLACE INTO verified_humans
+                            (artist_key, artist_name, mbid, earliest_year, has_human_links, source, reason, verified_at_ms)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """.trimIndent(),
+                        arrayOf<Any>(
+                            record.artistKey,
+                            record.artistName,
+                            record.mbid,
+                            record.earliestYear,
+                            if (record.hasHumanLinks) 1 else 0,
+                            record.source,
+                            record.reason,
+                            record.verifiedAtMs
+                        )
                     )
-                )
+                }
             }
 
             override fun count(): Int {
@@ -457,13 +469,15 @@ class HumanTracksDatabase(
             }
 
             override fun clear() {
-                writableDatabase.execSQL("DELETE FROM verified_humans")
+                synchronized(writeLock) {
+                    writableDatabase.execSQL("DELETE FROM verified_humans")
+                }
             }
         }
     }
 
-    fun appendHistory(entry: HistoryEntry, maxEntries: Int) {
-        if (maxEntries <= 0) return
+    fun appendHistory(entry: HistoryEntry, maxEntries: Int) = synchronized(writeLock) {
+        if (maxEntries <= 0) return@synchronized
         val db = writableDatabase
         db.beginTransactionNonExclusive()
         try {
@@ -519,7 +533,7 @@ class HumanTracksDatabase(
         return out
     }
 
-    fun clearHistory() {
+    fun clearHistory() = synchronized(writeLock) {
         writableDatabase.execSQL("DELETE FROM history")
     }
 

@@ -36,6 +36,10 @@ class HumanTracksDatabaseTest {
                 if (cur.moveToFirst()) cur.getString(0) else ""
             }
             assertEquals("wal", journalMode.lowercase())
+            val busyTimeout = sqlDb.rawQuery("PRAGMA busy_timeout", null).use { cur ->
+                if (cur.moveToFirst()) cur.getInt(0) else -1
+            }
+            assertTrue("Expected busy_timeout >= 2500, got $busyTimeout", busyTimeout >= 2500)
 
             val artistPlan = explainQueryPlan(
                 db,
@@ -625,6 +629,57 @@ class HumanTracksDatabaseTest {
         } finally {
             upgraded.close()
             ctx.deleteDatabase(upgradeDbName)
+        }
+    }
+
+    @Test
+    fun concurrentWritesAndClearsDoNotThrowLockedException() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "test_db_concurrent.db"
+        ctx.deleteDatabase(dbName)
+        val db = HumanTracksDatabase(ctx, dbName)
+        try {
+            val verified = db.asVerifiedHumanStore()
+            val cache = db.asVerdictCacheStore()
+            val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+
+            val t1 = Thread {
+                try {
+                    for (i in 0 until 30) {
+                        db.replaceFeed(
+                            "feed-conc",
+                            FeedKind.AI_BLOCKLIST,
+                            listOf(FeedEntry("feed-conc", name = "Bot $i", score = 9)),
+                            i.toLong()
+                        )
+                        db.appendHistory(HistoryEntry(i.toLong(), "pkg", "Bot $i", "T$i", "SKIP", "r", true), maxEntries = 20)
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+            val t2 = Thread {
+                try {
+                    for (i in 0 until 30) {
+                        verified.put(VerifiedHumanRecord("human $i", "Human $i", earliestYear = 2005, verifiedAtMs = i.toLong()))
+                        cache.put("verdict", "k$i", VerdictResult("Human $i", "T", "ALLOW", "none", "r", emptyList()), 1000L + i, 60_000L)
+                        if (i % 5 == 0) {
+                            verified.clear()
+                            cache.clear()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+            t1.start()
+            t2.start()
+            t1.join(15_000L)
+            t2.join(15_000L)
+            assertTrue("Expected zero concurrency errors, got: $errors", errors.isEmpty())
+        } finally {
+            db.close()
+            ctx.deleteDatabase(dbName)
         }
     }
 

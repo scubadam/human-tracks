@@ -10,6 +10,7 @@ import androidx.compose.ui.test.performClick
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.scubadam.humantracks.service.FeedSyncScheduler
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -22,6 +23,12 @@ class MainActivitySmokeInstrumentedTest {
 
     @get:Rule
     val composeRule = createAndroidComposeRule<MainActivity>()
+
+    @After
+    fun tearDown() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        ctx.getSystemService(JobScheduler::class.java)?.cancel(FeedSyncScheduler.SYNC_JOB_ID)
+    }
 
     @Test
     fun launchesMainActivityNavigatesAllTabsAndSchedulesAutoSyncOnRealAndroid() {

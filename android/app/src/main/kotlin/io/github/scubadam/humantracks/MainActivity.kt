@@ -70,6 +70,7 @@ import io.github.scubadam.humantracks.engine.PolicyConfig
 import io.github.scubadam.humantracks.engine.SkipAction
 import io.github.scubadam.humantracks.engine.ThemeMode
 import io.github.scubadam.humantracks.engine.VerdictResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 internal fun resolveUseDarkTheme(themeMode: ThemeMode, systemInDarkTheme: Boolean): Boolean {
@@ -333,7 +334,7 @@ private fun DashboardScreen(
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Recent Activity", style = MaterialTheme.typography.titleMedium)
-                OutlinedButton(onClick = { container.clearHistory() }) {
+                OutlinedButton(onClick = { scope.launch(Dispatchers.IO) { container.clearHistory() } }) {
                     Text("Clear")
                 }
             }
@@ -423,7 +424,7 @@ private fun ListsAndFeedsScreen(
                         }
                         OutlinedButton(
                             enabled = verifiedHumansCount > 0,
-                            onClick = { container.clearVerifiedHumanCache() }
+                            onClick = { scope.launch(Dispatchers.IO) { container.clearVerifiedHumanCache() } }
                         ) {
                             Text("Clear Verified Cache")
                         }
