@@ -230,23 +230,17 @@ privacy:
       method: 'POST',
       body: JSON.stringify({ artist: 'KATSEYE', title: 'Gabriela', source: 'android_auto', device_name: 'Pixel Phone' }),
     });
-    await fetchJSON(`${mockHttpUrl}/mock/cast/play`, {
+    await fetchJSON(`${htUrl}/api/v1/check`, {
       method: 'POST',
-      body: JSON.stringify({ app: 'YouTube Music', artist: 'Glass Harbor', title: 'Real Indie Track', media_session_id: 101 }),
+      body: JSON.stringify({ artist: 'Glass Harbor', title: 'Real Indie Track', source: 'cast', device_name: 'Living Room Speaker' }),
     });
-    await fetchJSON(`${mockHttpUrl}/mock/cast/play`, {
+    await fetchJSON(`${htUrl}/api/v1/check`, {
       method: 'POST',
-      body: JSON.stringify({ app: 'YouTube Music', artist: 'The Velvet Sundown', title: 'Let it Burn', media_session_id: 102 }),
+      body: JSON.stringify({ artist: 'Breaking Rust', title: 'Walk My Walk', source: 'cast', device_name: 'Living Room Speaker' }),
     });
-    await fetchJSON(`${mockHttpUrl}/mock/ha/play`, {
+    await fetchJSON(`${htUrl}/api/v1/check`, {
       method: 'POST',
-      body: JSON.stringify({
-        entity_id: 'media_player.kitchen_speaker',
-        friendly_name: 'Kitchen Speaker',
-        app_name: 'YouTube Music',
-        artist: 'Synthetic Choir',
-        title: 'Prompted Anthem',
-      }),
+      body: JSON.stringify({ artist: 'Synthetic Choir', title: 'Prompted Anthem', source: 'home_assistant', device_name: 'Kitchen Speaker' }),
     });
 
     await waitFor('5 seeded history entries', 15000, async () => {

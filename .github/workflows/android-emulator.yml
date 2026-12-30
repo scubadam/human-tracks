@@ -86,12 +86,3 @@ jobs:
           path: android/app/build/reports/androidTests/connected/
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Upload Android Doc Screenshots
-        uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: android-doc-screenshots
-          path: android/app/build/reports/doc-screenshots/
-          if-no-files-found: ignore
-          retention-days: 14
