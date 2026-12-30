@@ -1,12 +1,15 @@
 package io.github.scubadam.humantracks
 
+import android.Manifest
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.Context
+import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
 import io.github.scubadam.humantracks.data.HumanTracksDatabase
 import io.github.scubadam.humantracks.engine.FeedEntry
 import io.github.scubadam.humantracks.engine.FeedKind
+import io.github.scubadam.humantracks.engine.HistoryEntry
 import io.github.scubadam.humantracks.engine.MusicBrainzClient
 import io.github.scubadam.humantracks.engine.PolicyConfig
 import io.github.scubadam.humantracks.engine.TrackInput
@@ -14,6 +17,8 @@ import io.github.scubadam.humantracks.engine.VerdictEngine
 import io.github.scubadam.humantracks.service.FeedSyncJobService
 import io.github.scubadam.humantracks.service.FeedSyncScheduler
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -29,6 +34,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -386,6 +392,66 @@ class AndroidDatabaseAndAutoSyncTest {
         } finally {
             controller.destroy()
             server.shutdown()
+        }
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun manifestDeclaresRequiredPermissionsAndJobServiceForAndroid14Plus() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val pkgInfo = ctx.packageManager.getPackageInfo(
+            ctx.packageName,
+            PackageManager.GET_PERMISSIONS or PackageManager.GET_SERVICES
+        )
+        val perms = pkgInfo.requestedPermissions?.toSet().orEmpty()
+        assertTrue("Missing INTERNET permission", perms.contains(Manifest.permission.INTERNET))
+        assertTrue("Missing ACCESS_NETWORK_STATE permission", perms.contains(Manifest.permission.ACCESS_NETWORK_STATE))
+        assertTrue("Missing RECEIVE_BOOT_COMPLETED permission", perms.contains(Manifest.permission.RECEIVE_BOOT_COMPLETED))
+
+        val syncService = pkgInfo.services?.firstOrNull { it.name == FeedSyncJobService::class.java.name }
+        assertNotNull("FeedSyncJobService missing from manifest", syncService)
+        assertEquals("android.permission.BIND_JOB_SERVICE", syncService!!.permission)
+    }
+
+    @Test
+    fun appContainerMigratesLegacyJsonAsynchronouslyOffMainThread() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val json = Json { encodeDefaults = true }
+        val feedsFile = File(ctx.filesDir, "feeds_by_source.json")
+        val historyFile = File(ctx.filesDir, "history.json")
+        try {
+            feedsFile.writeText(
+                json.encodeToString(
+                    mapOf(
+                        "mankidev-aimusic" to listOf(
+                            FeedEntry("mankidev-aimusic", name = "Async Legacy Bot", channelId = "UC0000000000000000000055", score = 9)
+                        )
+                    )
+                )
+            )
+            historyFile.writeText(
+                json.encodeToString(
+                    listOf(HistoryEntry(1500L, "pkg", "Legacy History Act", "Track 1", "ALLOW", "r", false))
+                )
+            )
+
+            val container = AppContainer.get(ctx)
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline &&
+                (!container.store.isMigratedToSqlite() || container.feedStats.value.artists != 1)
+            ) {
+                Thread.sleep(25)
+            }
+
+            assertTrue("Expected legacy migration flag to be set", container.store.isMigratedToSqlite())
+            assertFalse("feeds_by_source.json should be deleted after async migration", feedsFile.exists())
+            assertFalse("history.json should be deleted after async migration", historyFile.exists())
+            assertEquals(1, container.feedStats.value.artists)
+            assertEquals(1, container.history.value.size)
+            assertNotNull(container.db.lookupArtist(FeedKind.AI_BLOCKLIST, "Async Legacy Bot", 6, emptySet()))
+        } finally {
+            feedsFile.delete()
+            historyFile.delete()
         }
     }
 
