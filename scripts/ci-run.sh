@@ -177,6 +177,32 @@ run_android_emulator() {
   (cd android && ./gradlew --no-daemon connectedDebugAndroidTest)
 }
 
+run_live_canary_go() {
+  echo "=== [live-canary-go] Live community feeds & MusicBrainz contract canary (Go) ==="
+  go test -tags=live -count=1 -v -timeout 5m ./tests -run TestLiveUpstreamCanary
+}
+
+run_live_canary_android() {
+  echo "=== [live-canary-android] Live community feeds & MusicBrainz contract canary (Android) ==="
+  local jh ah
+  jh="$(detect_java_home)"
+  if [[ -z "$jh" ]]; then
+    echo "FAIL: No JDK containing bin/javac found."
+    exit 1
+  fi
+  ah="$(detect_android_home)"
+  if [[ -z "$ah" ]]; then
+    echo "FAIL: No Android SDK directory found."
+    exit 1
+  fi
+  export JAVA_HOME="$jh"
+  export PATH="${JAVA_HOME}/bin:${PATH}"
+  export ANDROID_HOME="$ah"
+  export ANDROID_SDK_ROOT="$ah"
+
+  (cd android && HUMAN_TRACKS_LIVE_TESTS=1 ./gradlew --no-daemon :app:testDebugUnitTest --rerun --tests io.github.scubadam.humantracks.LiveUpstreamCanaryTest)
+}
+
 case "$TASK" in
   hygiene)
     run_hygiene
@@ -193,6 +219,16 @@ case "$TASK" in
   android-emulator)
     run_android_emulator
     ;;
+  live-canary-go)
+    run_live_canary_go
+    ;;
+  live-canary-android)
+    run_live_canary_android
+    ;;
+  live-canary)
+    run_live_canary_go
+    run_live_canary_android
+    ;;
   all)
     run_hygiene
     run_backend
@@ -200,7 +236,7 @@ case "$TASK" in
     run_android
     ;;
   *)
-    echo "Usage: $0 {hygiene|backend|integration|android|android-emulator|all}"
+    echo "Usage: $0 {hygiene|backend|integration|android|android-emulator|live-canary|live-canary-go|live-canary-android|all}"
     exit 2
     ;;
 esac

@@ -137,7 +137,15 @@ class TrackGuardNotificationService : NotificationListenerService() {
     }
 
     private fun handleTrack(controller: MediaController, metadata: MediaMetadata?) {
-        val md = metadata ?: return
+        handleMediaTrack(AppContainer.get(this), controller, metadata)
+    }
+
+    internal fun handleMediaTrack(
+        container: AppContainer,
+        controller: MediaController,
+        metadata: MediaMetadata?
+    ): Job? {
+        val md = metadata ?: return null
         val rawArtist = md.getString(MediaMetadata.METADATA_KEY_ARTIST)
             ?: md.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
             ?: ""
@@ -146,14 +154,13 @@ class TrackGuardNotificationService : NotificationListenerService() {
         val rawSub = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE) ?: ""
 
         val pkg = controller.packageName
-        if (!shouldProcessTrack(pkg, rawArtist, rawTitle, rawSub)) return
+        if (!shouldProcessTrack(pkg, rawArtist, rawTitle, rawSub)) return null
         val split = ArtistNormalizer.splitArtists(rawArtist, rawTitle, rawSub)
         val trackKey = computeTrackKey(rawArtist, rawTitle, rawSub)
 
-        val container = AppContainer.get(this)
         container.updateNowPlaying("${split.primary} — ${split.inferredTitle}")
 
-        serviceScope.launch {
+        return serviceScope.launch {
             runCatching {
                 val policy = container.policy.value
                 val verdict = container.engine.evaluate(

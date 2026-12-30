@@ -179,3 +179,33 @@ func TestSkipGuardDedupAndCircuitBreaker(t *testing.T) {
 		t.Fatal("skip after cooldown expiry should resume")
 	}
 }
+
+func TestAITaggedMusicBrainzEvidenceNeverVerifiesHuman(t *testing.T) {
+	mb := stubMB{
+		results: map[string]musicbrainz.HumanEvidence{
+			"Synthetic Sunset": {Found: true, MBID: "mb-ai-1", EarliestYear: 2015, HasHumanLinks: true, AITagged: true},
+		},
+	}
+	eng, st, idx := newTestEngine(t, mb, nil, nil)
+	idx.ReplaceFeed("test-feed", []feeds.Entry{
+		{Name: "Synthetic Sunset", Score: 10},
+	}, time.Now().UTC())
+
+	// Blocklist collision must NOT trigger protected_human_homonym when AITagged is true.
+	res := eng.Check(context.Background(), TrackInput{Artist: "Synthetic Sunset", Title: "Song"})
+	if res.Verdict != VerdictSkip || res.MatchedRule != "community_blocklist_artist" {
+		t.Fatalf("expected community_blocklist_artist SKIP for AI-tagged artist, got %+v", res)
+	}
+
+	// Unlisted in strict mode must NOT trigger verified_human_footprint when AITagged is true.
+	idx.ReplaceFeed("test-feed", nil, time.Now().UTC())
+	pol := st.Policy()
+	pol.Mode = config.ModeStrict
+	if err := st.SetPolicy(pol); err != nil {
+		t.Fatal(err)
+	}
+	res = eng.Check(context.Background(), TrackInput{Artist: "Synthetic Sunset", Title: "Song 2"})
+	if res.Verdict != VerdictSkip || res.MatchedRule != "strict_unverified_artist" {
+		t.Fatalf("expected strict_unverified_artist SKIP for AI-tagged artist, got %+v", res)
+	}
+}

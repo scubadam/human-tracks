@@ -70,6 +70,7 @@ import io.github.scubadam.humantracks.engine.PolicyConfig
 import io.github.scubadam.humantracks.engine.SkipAction
 import io.github.scubadam.humantracks.engine.ThemeMode
 import io.github.scubadam.humantracks.engine.VerdictResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 internal fun resolveUseDarkTheme(themeMode: ThemeMode, systemInDarkTheme: Boolean): Boolean {
@@ -333,7 +334,7 @@ private fun DashboardScreen(
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("Recent Activity", style = MaterialTheme.typography.titleMedium)
-                OutlinedButton(onClick = { container.clearHistory() }) {
+                OutlinedButton(onClick = { scope.launch(Dispatchers.IO) { container.clearHistory() } }) {
                     Text("Clear")
                 }
             }
@@ -403,7 +404,7 @@ private fun ListsAndFeedsScreen(
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text("MusicBrainz Open Music Encyclopedia", fontWeight = FontWeight.Medium)
                             Text(
-                                "Verifies real pre-${policy.humanCutoffYear} discographies and Bandcamp / Discogs / Setlist.fm / Wikidata / Wikipedia profiles." +
+                                "Verifies real pre-${policy.humanCutoffYear} discographies and Bandcamp / Discogs / Setlist.fm / Songkick / Bandsintown profiles (ignores AI-tagged entries)." +
                                     if (policy.mode == DetectionMode.BLOCKLIST_ONLY) " (Inactive while mode is blocklist_only.)" else "",
                                 style = MaterialTheme.typography.bodySmall
                             )
@@ -423,7 +424,7 @@ private fun ListsAndFeedsScreen(
                         }
                         OutlinedButton(
                             enabled = verifiedHumansCount > 0,
-                            onClick = { container.clearVerifiedHumanCache() }
+                            onClick = { scope.launch(Dispatchers.IO) { container.clearVerifiedHumanCache() } }
                         ) {
                             Text("Clear Verified Cache")
                         }

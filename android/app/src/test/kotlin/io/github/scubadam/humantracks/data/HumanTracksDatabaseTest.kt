@@ -36,6 +36,10 @@ class HumanTracksDatabaseTest {
                 if (cur.moveToFirst()) cur.getString(0) else ""
             }
             assertEquals("wal", journalMode.lowercase())
+            val busyTimeout = sqlDb.rawQuery("PRAGMA busy_timeout", null).use { cur ->
+                if (cur.moveToFirst()) cur.getInt(0) else -1
+            }
+            assertTrue("Expected busy_timeout >= 2500, got $busyTimeout", busyTimeout >= 2500)
 
             val artistPlan = explainQueryPlan(
                 db,
@@ -547,7 +551,7 @@ class HumanTracksDatabaseTest {
 
             val upgraded = HumanTracksDatabase(ctx, upgradeDbName)
             try {
-                assertEquals(2, upgraded.readableDatabase.version)
+                assertEquals(3, upgraded.readableDatabase.version)
                 assertEquals(listOf("Legacy Band"), upgraded.loadHistory(10).map { it.artist })
                 assertEquals(0, upgraded.asVerifiedHumanStore().count())
                 upgraded.asVerifiedHumanStore().put(
@@ -561,6 +565,121 @@ class HumanTracksDatabaseTest {
             db.close()
             ctx.deleteDatabase(dbName)
             ctx.deleteDatabase(upgradeDbName)
+        }
+    }
+
+    @Test
+    fun upgradeFromV2ToV3PurgesPostCutoffMusicBrainzAndVerdictCacheWhileKeepingPre2023AndRemote() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val upgradeDbName = "test_db_upgrade_v2_to_v3.db"
+        ctx.deleteDatabase(upgradeDbName)
+        val dbFile = ctx.getDatabasePath(upgradeDbName)
+        dbFile.parentFile?.mkdirs()
+        val rawV2 = SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            rawV2.execSQL(
+                "CREATE TABLE feed_sources (feed_id TEXT PRIMARY KEY, kind TEXT NOT NULL, artist_count INTEGER NOT NULL, channel_count INTEGER NOT NULL, last_sync_ms INTEGER NOT NULL)"
+            )
+            rawV2.execSQL(
+                "CREATE TABLE feed_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, feed_id TEXT NOT NULL, kind TEXT NOT NULL, artist_key TEXT NOT NULL, channel_key TEXT NOT NULL, handle_key TEXT NOT NULL, name TEXT NOT NULL, channel_id TEXT NOT NULL, handle TEXT NOT NULL, score INTEGER NOT NULL)"
+            )
+            rawV2.execSQL(
+                "CREATE TABLE verdict_cache (namespace TEXT NOT NULL, cache_key TEXT NOT NULL, verdict_json TEXT NOT NULL, cached_at_ms INTEGER NOT NULL, PRIMARY KEY (namespace, cache_key))"
+            )
+            rawV2.execSQL(
+                "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL, package_name TEXT NOT NULL, artist TEXT NOT NULL, title TEXT NOT NULL, verdict TEXT NOT NULL, matched_rule TEXT NOT NULL, skipped INTEGER NOT NULL)"
+            )
+            rawV2.execSQL(
+                "CREATE TABLE verified_humans (artist_key TEXT PRIMARY KEY, artist_name TEXT NOT NULL, mbid TEXT NOT NULL, earliest_year INTEGER NOT NULL, has_human_links INTEGER NOT NULL, source TEXT NOT NULL, reason TEXT NOT NULL, verified_at_ms INTEGER NOT NULL)"
+            )
+            rawV2.execSQL(
+                "INSERT INTO verified_humans VALUES ('pre band', 'Pre Band', 'mb-1', 1991, 0, 'musicbrainz', 'since 1991', 1000)"
+            )
+            rawV2.execSQL(
+                "INSERT INTO verified_humans VALUES ('undated wiki', 'Undated Wiki', 'mb-2', 0, 1, 'musicbrainz', 'wiki link', 2000)"
+            )
+            rawV2.execSQL(
+                "INSERT INTO verified_humans VALUES ('post band', 'Post Band', 'mb-3', 2025, 1, 'musicbrainz', 'wiki link', 3000)"
+            )
+            rawV2.execSQL(
+                "INSERT INTO verified_humans VALUES ('remote band', 'Remote Band', '', 0, 0, 'remote_server', 'remote verified', 4000)"
+            )
+            rawV2.execSQL(
+                "INSERT INTO verdict_cache VALUES ('homonym', '2023|stale bot', '{}', 5000)"
+            )
+            rawV2.version = 2
+        } finally {
+            rawV2.close()
+        }
+
+        val upgraded = HumanTracksDatabase(ctx, upgradeDbName)
+        try {
+            assertEquals(3, upgraded.readableDatabase.version)
+            val verified = upgraded.asVerifiedHumanStore()
+            assertEquals(2, verified.count())
+            assertNotNull(verified.get("pre band"))
+            assertNotNull(verified.get("remote band"))
+            assertNull(verified.get("undated wiki"))
+            assertNull(verified.get("post band"))
+
+            val verdictCacheCount = upgraded.readableDatabase.rawQuery("SELECT COUNT(*) FROM verdict_cache", null).use { cur ->
+                if (cur.moveToFirst()) cur.getInt(0) else -1
+            }
+            assertEquals(0, verdictCacheCount)
+        } finally {
+            upgraded.close()
+            ctx.deleteDatabase(upgradeDbName)
+        }
+    }
+
+    @Test
+    fun concurrentWritesAndClearsDoNotThrowLockedException() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "test_db_concurrent.db"
+        ctx.deleteDatabase(dbName)
+        val db = HumanTracksDatabase(ctx, dbName)
+        try {
+            val verified = db.asVerifiedHumanStore()
+            val cache = db.asVerdictCacheStore()
+            val errors = java.util.concurrent.CopyOnWriteArrayList<Throwable>()
+
+            val t1 = Thread {
+                try {
+                    for (i in 0 until 30) {
+                        db.replaceFeed(
+                            "feed-conc",
+                            FeedKind.AI_BLOCKLIST,
+                            listOf(FeedEntry("feed-conc", name = "Bot $i", score = 9)),
+                            i.toLong()
+                        )
+                        db.appendHistory(HistoryEntry(i.toLong(), "pkg", "Bot $i", "T$i", "SKIP", "r", true), maxEntries = 20)
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+            val t2 = Thread {
+                try {
+                    for (i in 0 until 30) {
+                        verified.put(VerifiedHumanRecord("human $i", "Human $i", earliestYear = 2005, verifiedAtMs = i.toLong()))
+                        cache.put("verdict", "k$i", VerdictResult("Human $i", "T", "ALLOW", "none", "r", emptyList()), 1000L + i, 60_000L)
+                        if (i % 5 == 0) {
+                            verified.clear()
+                            cache.clear()
+                        }
+                    }
+                } catch (t: Throwable) {
+                    errors.add(t)
+                }
+            }
+            t1.start()
+            t2.start()
+            t1.join(15_000L)
+            t2.join(15_000L)
+            assertTrue("Expected zero concurrency errors, got: $errors", errors.isEmpty())
+        } finally {
+            db.close()
+            ctx.deleteDatabase(dbName)
         }
     }
 

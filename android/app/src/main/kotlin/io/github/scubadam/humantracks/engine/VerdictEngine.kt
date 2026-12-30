@@ -269,12 +269,8 @@ class VerdictEngine(
                 }
                 val ev = musicBrainz.lookupArtist(candidate)
                 if (ev != null) {
-                    val res = if (isVerifiedHumanEvidence(ev, policy.humanCutoffYear)) {
-                        val reason = if (ev.earliestYear in 1 until policy.humanCutoffYear) {
-                            "name '$candidate' appears in ${hit.feed}, but MusicBrainz lists artist since ${ev.earliestYear}"
-                        } else {
-                            "name '$candidate' appears in ${hit.feed}, but MusicBrainz links a trusted human music profile"
-                        }
+                    val res = if (isProtectedHomonymEvidence(ev, policy.humanCutoffYear)) {
+                        val reason = "name '$candidate' appears in ${hit.feed}, but MusicBrainz lists artist since ${ev.earliestYear}"
                         val cKey = ArtistNormalizer.artistKey(candidate)
                         if (cKey.isNotEmpty()) {
                             verifiedHumanStore.put(
@@ -429,7 +425,11 @@ class VerdictEngine(
         )
 
         internal fun isVerifiedHumanEvidence(ev: HumanEvidence, cutoffYear: Int): Boolean {
-            return ev.found && ((ev.earliestYear in 1 until cutoffYear) || ev.hasHumanLinks)
+            return ev.found && !ev.aiTagged && ((ev.earliestYear in 1 until cutoffYear) || ev.hasHumanLinks)
+        }
+
+        internal fun isProtectedHomonymEvidence(ev: HumanEvidence, cutoffYear: Int): Boolean {
+            return ev.found && !ev.aiTagged && (ev.earliestYear in 1 until cutoffYear)
         }
 
         internal fun isVerifiedHumanRecord(rec: VerifiedHumanRecord, cutoffYear: Int): Boolean {

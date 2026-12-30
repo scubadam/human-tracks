@@ -116,7 +116,12 @@ class VerdictEngineTest {
     @Test
     fun musicBrainzSecondaryLookupAndAllowFeedAndToggle() = runTest {
         assertTrue(MusicBrainzClient.isTrustedHumanHost("https://artist.bandcamp.com/album/demo"))
-        assertTrue(MusicBrainzClient.isTrustedHumanHost("https://en.wikipedia.org/wiki/Example_Band"))
+        assertTrue(MusicBrainzClient.isTrustedHumanHost("https://www.discogs.com/artist/12345"))
+        assertTrue(MusicBrainzClient.isTrustedHumanHost("https://www.setlist.fm/setlists/example-123.html"))
+        assertTrue(MusicBrainzClient.isTrustedHumanHost("https://www.songkick.com/artists/12345"))
+        assertTrue(MusicBrainzClient.isTrustedHumanHost("https://www.bandsintown.com/a/12345"))
+        assertFalse(MusicBrainzClient.isTrustedHumanHost("https://www.wikidata.org/wiki/Q135207113"))
+        assertFalse(MusicBrainzClient.isTrustedHumanHost("https://en.wikipedia.org/wiki/Example_Band"))
         assertFalse(MusicBrainzClient.isTrustedHumanHost("https://notbandcamp.com/fake"))
         assertFalse(MusicBrainzClient.isTrustedHumanHost("ftp://bandcamp.com/nope"))
 
@@ -178,6 +183,7 @@ class VerdictEngineTest {
                 return when (artist.lowercase()) {
                     "classic human" -> HumanEvidence(found = true, mbid = "mb-old", earliestYear = 1998, hasHumanLinks = false)
                     "modern band" -> HumanEvidence(found = true, mbid = "mb-new", earliestYear = 2025, hasHumanLinks = true)
+                    "blocklisted modern" -> HumanEvidence(found = true, mbid = "mb-bm", earliestYear = 2025, hasHumanLinks = true)
                     else -> HumanEvidence(found = false)
                 }
             }
@@ -185,7 +191,7 @@ class VerdictEngineTest {
         val blockFeed = FeedIndex.fromEntries(
             listOf(
                 FeedEntry("ai-feed", name = "Classic Human", channelId = "UC0000000000000000000011", score = 10),
-                FeedEntry("ai-feed", name = "Modern Band", score = 10),
+                FeedEntry("ai-feed", name = "Blocklisted Modern", score = 10),
                 FeedEntry("ai-feed", name = "Pure Bot", score = 10)
             )
         )
@@ -195,11 +201,19 @@ class VerdictEngineTest {
             verifiedHumanStore = verifiedStore
         )
 
-        // First checks verify via MusicBrainz and persist both pre-2023 and >=2023 trusted-profile humans.
+        // First checks verify via MusicBrainz and persist both pre-2023 (homonym) and unlisted >=2023 trusted-profile humans.
         assertEquals("protected_human_homonym", engine.evaluate(TrackInput(artist = "Classic Human"), PolicyConfig()).matchedRule)
-        assertEquals("protected_human_homonym", engine.evaluate(TrackInput(artist = "Modern Band", source = VerdictEngine.SOURCE_PREVIEW), PolicyConfig()).matchedRule)
+        assertEquals("verified_human_footprint", engine.evaluate(TrackInput(artist = "Modern Band", source = VerdictEngine.SOURCE_PREVIEW), PolicyConfig()).matchedRule)
         assertEquals(2, mbCalls.get())
         assertEquals(2, verifiedStore.count())
+
+        // A blocklisted post-2023 artist with hasHumanLinks alone must NOT override an active AI blocklist hit.
+        val blocklistedModern = engine.evaluate(TrackInput(artist = "Blocklisted Modern"), PolicyConfig())
+        assertEquals("SKIP", blocklistedModern.verdict)
+        assertEquals("community_blocklist_artist", blocklistedModern.matchedRule)
+        assertEquals(3, mbCalls.get())
+        assertEquals(2, verifiedStore.count())
+        assertNull(verifiedStore.get("blocklisted modern"))
 
         // invalidateCache() must NOT clear verified_humans; both now short-circuit AI name checks & MB.
         engine.invalidateCache()
@@ -212,13 +226,13 @@ class VerdictEngineTest {
         assertEquals("ALLOW", cachedModern.verdict)
         assertEquals("verified_human_cached", cachedModern.matchedRule)
         assertTrue(cachedModern.cached)
-        assertEquals(2, mbCalls.get())
+        assertEquals(3, mbCalls.get())
 
         // Collab safety: verified artist + blocked bot still skips the bot.
         val collab = engine.evaluate(TrackInput(artist = "Classic Human feat. Pure Bot"), PolicyConfig())
         assertEquals("SKIP", collab.verdict)
         assertEquals("community_blocklist_artist", collab.matchedRule)
-        assertEquals(3, mbCalls.get())
+        assertEquals(4, mbCalls.get())
 
         // Overrides still win over cached verified humans.
         assertEquals(
@@ -238,7 +252,7 @@ class VerdictEngineTest {
         engine.clearVerifiedHumans()
         assertEquals(0, verifiedStore.count())
         assertEquals("protected_human_homonym", engine.evaluate(TrackInput(artist = "Classic Human"), PolicyConfig()).matchedRule)
-        assertEquals(4, mbCalls.get())
+        assertEquals(5, mbCalls.get())
     }
 
     @Test
@@ -810,6 +824,153 @@ class VerdictEngineTest {
             assertEquals(2009, capVerified.get("queue two")?.earliestYear)
         } finally {
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun musicBrainzAiTagsDisambiguationAndWikidataDoNotVerifyAiBands() = runTest {
+        val server = MockWebServer()
+        server.start()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val client = MusicBrainzClient(
+                baseUrl = server.url("/").toString(),
+                minGapMs = 0L,
+                maxRetryAttempts = 1,
+                retryBaseDelayMs = 0L
+            )
+
+            // 1. AI-tagged artist (like The Velvet Sundown) returns aiTagged=true in 1 HTTP call (no secondary lookups).
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"artists":[{"id":"mb-ai-1","type":"Other","score":100,"name":"Synthetic Sunset","life-span":{"ended":null},"tags":[{"count":7,"name":"ai"},{"count":5,"name":"ai generated"},{"count":2,"name":"ai slop"}]}]}"""
+                )
+            )
+            val taggedEv = client.lookupArtist("Synthetic Sunset")
+            assertNotNull(taggedEv)
+            assertTrue(taggedEv!!.found)
+            assertTrue(taggedEv.aiTagged)
+            assertFalse(taggedEv.hasHumanLinks)
+            assertEquals(0, taggedEv.earliestYear)
+            assertEquals(1, server.requestCount)
+
+            // 2. AI disambiguation artist (like Breaking Rust / Xania Monet) returns aiTagged=true in 1 HTTP call.
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"artists":[{"id":"mb-ai-2","score":100,"name":"Rust Bot","disambiguation":"AI artist","life-span":{"ended":null},"tags":[{"count":4,"name":"ai"}]}]}"""
+                )
+            )
+            val disambigEv = client.lookupArtist("Rust Bot")
+            assertNotNull(disambigEv)
+            assertTrue(disambigEv!!.aiTagged)
+            assertEquals(2, server.requestCount)
+
+            // 3. Detail-only AI tag overrides even a Bandcamp link returned in url-rels.
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"artists":[{"id":"mb-ai-3","score":100,"name":"Hidden Bot","life-span":{}}]}"""
+                )
+            )
+            server.enqueue(MockResponse().setBody("""{"release-groups":[]}"""))
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"tags":[{"count":2,"name":"ai-generated"}],"relations":[{"url":{"resource":"https://hiddenbot.bandcamp.com"}}]}"""
+                )
+            )
+            val detailAiEv = client.lookupArtist("Hidden Bot")
+            assertNotNull(detailAiEv)
+            assertTrue(detailAiEv!!.aiTagged)
+            assertFalse(detailAiEv.hasHumanLinks)
+            assertEquals(5, server.requestCount)
+            assertTrue(server.takeRequest().path!!.startsWith("/ws/2/artist/?query="))
+            server.takeRequest()
+            server.takeRequest()
+            server.takeRequest()
+            assertTrue(server.takeRequest().path!!.contains("inc=url-rels+tags"))
+
+            // 4. Undated artist with ONLY wikidata.org / wikipedia.org links is NOT verified as human.
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"artists":[{"id":"mb-wiki","score":100,"name":"Wiki Only Act","life-span":{}}]}"""
+                )
+            )
+            server.enqueue(MockResponse().setBody("""{"release-groups":[]}"""))
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"tags":[],"relations":[{"url":{"resource":"https://www.wikidata.org/wiki/Q999999"}},{"url":{"resource":"https://en.wikipedia.org/wiki/Wiki_Only_Act"}}]}"""
+                )
+            )
+            val wikiOnlyEv = client.lookupArtist("Wiki Only Act")
+            assertNotNull(wikiOnlyEv)
+            assertFalse(wikiOnlyEv!!.aiTagged)
+            assertFalse(wikiOnlyEv.hasHumanLinks)
+            assertEquals(0, wikiOnlyEv.earliestYear)
+
+            // 5. True homonym: search returns BOTH a 2025 AI-tagged entry and a 1998 human entry -> picks human.
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"artists":[
+                        {"id":"mb-sol-ai","score":100,"name":"Solaris","disambiguation":"AI artist","life-span":{"begin":"2025"},"tags":[{"count":3,"name":"ai"}]},
+                        {"id":"mb-sol-human","score":100,"name":"Solaris","disambiguation":"rock band","life-span":{"begin":"1998"},"tags":[{"count":2,"name":"rock"}]}
+                    ]}"""
+                )
+            )
+            val homonymEv = client.lookupArtist("Solaris")
+            assertNotNull(homonymEv)
+            assertFalse(homonymEv!!.aiTagged)
+            assertEquals("mb-sol-human", homonymEv.mbid)
+            assertEquals(1998, homonymEv.earliestYear)
+
+            // Verify VerdictEngine (blocklist, STRICT, SOURCE_PREVIEW) and MusicBrainzEnricher never verify/cache aiTagged or Wiki-only.
+            val verifiedStore = InMemoryVerifiedHumanStore()
+            val cacheStore = InMemoryVerdictCacheStore()
+            val stubMb = object : MusicBrainzLookup {
+                override suspend fun lookupArtist(artist: String): HumanEvidence? = when (artist) {
+                    "Synthetic Sunset" -> HumanEvidence(found = true, mbid = "mb-ai-1", earliestYear = 2015, hasHumanLinks = true, aiTagged = true)
+                    "Wiki Only Act" -> HumanEvidence(found = true, mbid = "mb-wiki", earliestYear = 0, hasHumanLinks = false, aiTagged = false)
+                    else -> HumanEvidence(found = false)
+                }
+            }
+            val blockFeed = FeedIndex.fromEntries(listOf(FeedEntry("ai-feed", name = "Synthetic Sunset", score = 10)))
+            val engine = VerdictEngine(
+                feedProvider = { blockFeed },
+                musicBrainz = stubMb,
+                cacheStore = cacheStore,
+                verifiedHumanStore = verifiedStore
+            )
+
+            assertEquals("SKIP", engine.evaluate(TrackInput(artist = "Synthetic Sunset"), PolicyConfig()).verdict)
+            assertEquals("SKIP", engine.evaluate(TrackInput(artist = "Synthetic Sunset"), PolicyConfig(mode = DetectionMode.STRICT)).verdict)
+            assertEquals(
+                "conservative_allow_unlisted",
+                engine.evaluate(TrackInput(artist = "Wiki Only Act", source = VerdictEngine.SOURCE_PREVIEW), PolicyConfig()).matchedRule
+            )
+            engine.invalidateCache()
+            assertEquals(
+                "strict_unverified_artist",
+                engine.evaluate(TrackInput(artist = "Wiki Only Act"), PolicyConfig(mode = DetectionMode.STRICT)).matchedRule
+            )
+            assertEquals(0, verifiedStore.count())
+
+            val enricher = MusicBrainzEnricher(
+                musicBrainz = stubMb,
+                verifiedHumanStore = verifiedStore,
+                verdictCacheStore = cacheStore,
+                scope = scope,
+                retryDelaysMs = listOf(10L)
+            )
+            enricher.enqueue("Synthetic Sunset", PolicyConfig())
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline &&
+                cacheStore.get(VerdictEngine.CACHE_NS_VERDICT, "synthetic sunset", System.currentTimeMillis(), 86_400_000L) == null
+            ) {
+                Thread.sleep(15)
+            }
+            assertEquals(0, verifiedStore.count())
+            assertNotNull(cacheStore.get(VerdictEngine.CACHE_NS_VERDICT, "synthetic sunset", System.currentTimeMillis(), 86_400_000L))
+        } finally {
+            scope.cancel()
+            server.shutdown()
         }
     }
 }

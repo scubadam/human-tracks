@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -23,7 +24,8 @@ data class HumanEvidence(
     val found: Boolean = false,
     val mbid: String = "",
     val earliestYear: Int = 0,
-    val hasHumanLinks: Boolean = false
+    val hasHumanLinks: Boolean = false,
+    val aiTagged: Boolean = false
 )
 
 interface MusicBrainzLookup {
@@ -57,12 +59,17 @@ class MusicBrainzClient(
         val target = trimmed.lowercase()
         var bestMbid = ""
         var earliest = 0
+        var aiMbid = ""
         for (item in artists) {
             val obj = item as? JsonObject ?: continue
             val score = obj["score"]?.jsonPrimitive?.intOrNull ?: 0
             val name = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
             if (score < 95 || name.lowercase() != target) continue
             val mbid = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (isAiTaggedArtist(obj)) {
+                if (aiMbid.isEmpty()) aiMbid = mbid
+                continue
+            }
             val begin = obj["life-span"]?.jsonObject?.get("begin")?.jsonPrimitive?.contentOrNull.orEmpty()
             val year = begin.take(4).toIntOrNull()?.takeIf { it in 1900..2100 } ?: 0
             if (bestMbid.isEmpty() || (year > 0 && (earliest == 0 || year < earliest))) {
@@ -70,7 +77,13 @@ class MusicBrainzClient(
                 earliest = year
             }
         }
-        if (bestMbid.isEmpty()) return@withContext HumanEvidence()
+        if (bestMbid.isEmpty()) {
+            return@withContext if (aiMbid.isNotEmpty()) {
+                HumanEvidence(found = true, mbid = aiMbid, earliestYear = 0, hasHumanLinks = false, aiTagged = true)
+            } else {
+                HumanEvidence()
+            }
+        }
 
         var hasHumanLinks = false
         // Best-effort secondary checks only when life-span.begin doesn't already prove pre-2023 history.
@@ -88,7 +101,16 @@ class MusicBrainzClient(
                 }
             }
 
-            val detail = fetchJsonObject("/ws/2/artist/$encodedMbid?inc=url-rels&fmt=json")
+            val detail = fetchJsonObject("/ws/2/artist/$encodedMbid?inc=url-rels+tags&fmt=json")
+            if (detail != null && isAiTaggedArtist(detail)) {
+                return@withContext HumanEvidence(
+                    found = true,
+                    mbid = bestMbid,
+                    earliestYear = 0,
+                    hasHumanLinks = false,
+                    aiTagged = true
+                )
+            }
             val relations = detail?.get("relations") as? JsonArray
             if (relations != null) {
                 for (rel in relations) {
@@ -122,7 +144,7 @@ class MusicBrainzClient(
                 .build()
 
             var retryWaitMs: Long? = null
-            val parsed = runCatching {
+            val parsed = try {
                 client.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val source = resp.body.source()
@@ -144,7 +166,14 @@ class MusicBrainzClient(
                     }
                     null
                 }
-            }.getOrNull()
+            } catch (_: IOException) {
+                if (attempt < attempts) {
+                    retryWaitMs = if (retryBaseDelayMs <= 0L) 0L else retryBaseDelayMs * attempt
+                }
+                null
+            } catch (_: Exception) {
+                null
+            }
 
             if (parsed != null) return parsed
             val waitMs = retryWaitMs
@@ -163,9 +192,35 @@ class MusicBrainzClient(
             "bandcamp.com",
             "discogs.com",
             "setlist.fm",
-            "wikidata.org",
-            "wikipedia.org"
+            "songkick.com",
+            "bandsintown.com"
         )
+        private val AI_TAGS = setOf(
+            "ai", "ai generated", "ai-generated", "ai music", "ai-music",
+            "ai slop", "ai-slop", "ai artist", "ai-artist", "ai band", "ai-band",
+            "ai vocals", "ai-vocals", "artificial intelligence",
+            "generative ai", "generative-ai", "suno", "suno ai", "udio", "udio ai"
+        )
+        private val AI_DISAMBIGUATION_REGEX = Regex(
+            "\\b(ai[- ]?(generated|artist|band|music|slop|character|project|singer|vocals|virtual)|artificial intelligence|generative ai|suno|udio)\\b",
+            RegexOption.IGNORE_CASE
+        )
+
+        internal fun isAiTaggedArtist(obj: JsonObject): Boolean {
+            val disambiguation = obj["disambiguation"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            if (disambiguation.isNotBlank() && AI_DISAMBIGUATION_REGEX.containsMatchIn(disambiguation)) {
+                return true
+            }
+            val tags = obj["tags"] as? JsonArray ?: return false
+            for (item in tags) {
+                val tagObj = item as? JsonObject ?: continue
+                val count = tagObj["count"]?.jsonPrimitive?.intOrNull ?: 0
+                if (count <= 0) continue
+                val tagName = tagObj["name"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase().orEmpty()
+                if (tagName in AI_TAGS) return true
+            }
+            return false
+        }
 
         internal fun isTrustedHumanHost(rawURL: String): Boolean {
             val trimmed = rawURL.trim()

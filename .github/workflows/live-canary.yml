@@ -1,0 +1,96 @@
+name: Live Upstream Canary
+
+on:
+  schedule:
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'internal/providers/musicbrainz/**'
+      - 'internal/engine/**'
+      - 'internal/feeds/**'
+      - 'android/app/src/main/kotlin/**/engine/**'
+      - 'tests/live_canary_test.go'
+      - 'android/app/src/test/kotlin/**/LiveUpstreamCanaryTest.kt'
+      - 'scripts/ci-run.sh'
+      - '.github/workflows/live-canary.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  go-live-canary:
+    name: Go Live Feeds & MusicBrainz Canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+          cache: true
+
+      - name: Run Go Live Upstream Canary
+        run: ./scripts/ci-run.sh live-canary-go
+
+  android-live-canary:
+    name: Android Live Feeds & MusicBrainz Canary
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v7
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Load DevContainer Image Config
+        id: env
+        run: |
+          set -a
+          source .devcontainer/.env
+          set +a
+          echo "ANDROID_BASE_IMAGE=${ANDROID_BASE_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_COMPILE_SDK=${ANDROID_COMPILE_SDK}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_BUILD_TOOLS=${ANDROID_BUILD_TOOLS}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_CMDLINE_TOOLS_REV=${ANDROID_CMDLINE_TOOLS_REV}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Android DevContainer Image
+        uses: docker/build-push-action@v7
+        with:
+          context: .devcontainer
+          file: .devcontainer/Dockerfile.android
+          tags: human-tracks-android-dev:ci
+          load: true
+          build-args: |
+            ANDROID_BASE_IMAGE=${{ steps.env.outputs.ANDROID_BASE_IMAGE }}
+            ANDROID_COMPILE_SDK=${{ steps.env.outputs.ANDROID_COMPILE_SDK }}
+            ANDROID_BUILD_TOOLS=${{ steps.env.outputs.ANDROID_BUILD_TOOLS }}
+            ANDROID_CMDLINE_TOOLS_REV=${{ steps.env.outputs.ANDROID_CMDLINE_TOOLS_REV }}
+          cache-from: type=gha,scope=devcontainer-android
+          cache-to: type=gha,mode=max,scope=devcontainer-android
+
+      - name: Run Android Live Upstream Canary Inside DevContainer
+        run: |
+          docker run --rm \
+            -e HUMAN_TRACKS_LIVE_TESTS=1 \
+            -v "${{ github.workspace }}:/workspace" \
+            -v human-tracks-gradle-cache:/root/.gradle \
+            human-tracks-android-dev:ci \
+            ./scripts/ci-run.sh live-canary-android
+
+      - name: Upload Android Canary Test Reports
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-live-canary-reports
+          path: android/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14
