@@ -150,6 +150,12 @@ class HumanTracksDatabase(
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         onCreate(db)
+        if (oldVersion < 3) {
+            db.execSQL(
+                "DELETE FROM verified_humans WHERE source = 'musicbrainz' AND (earliest_year = 0 OR earliest_year >= 2023)"
+            )
+            db.execSQL("DELETE FROM verdict_cache")
+        }
     }
 
     fun replaceFeed(feedId: String, kind: FeedKind, entries: List<FeedEntry>, syncedAtMs: Long) {
@@ -520,7 +526,7 @@ class HumanTracksDatabase(
     companion object {
         private const val TAG = "HumanTracksDB"
         const val DEFAULT_DB_NAME = "human_tracks.db"
-        const val DB_VERSION = 2
+        const val DB_VERSION = 3
 
         internal const val LOOKUP_ARTIST_SQL = """
             SELECT feed_id, name, channel_id, handle, score

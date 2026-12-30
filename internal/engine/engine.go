@@ -150,7 +150,7 @@ func (e *Engine) Check(ctx context.Context, in TrackInput) VerdictResult {
 
 					mbEv, mbErr := e.mb.LookupArtist(ctx, candidate)
 					if mbErr == nil {
-						if mbEv.Found && mbEv.EarliestYear > 0 && mbEv.EarliestYear < pol.HumanCutoffYear {
+						if !mbEv.AITagged && mbEv.Found && mbEv.EarliestYear > 0 && mbEv.EarliestYear < pol.HumanCutoffYear {
 							ytBlocked := false
 							ytErrOccurred := false
 							if e.yt != nil {
@@ -243,7 +243,7 @@ func (e *Engine) Check(ctx context.Context, in TrackInput) VerdictResult {
 		var mbFound bool
 		if e.mb != nil && primary != "" {
 			if mbEv, err := e.mb.LookupArtist(ctx, primary); err == nil && mbEv.Found {
-				if (mbEv.EarliestYear > 0 && mbEv.EarliestYear < pol.HumanCutoffYear) || mbEv.HasHumanLinks {
+				if !mbEv.AITagged && ((mbEv.EarliestYear > 0 && mbEv.EarliestYear < pol.HumanCutoffYear) || mbEv.HasHumanLinks) {
 					mbFound = true
 					msg := fmt.Sprintf("verified MusicBrainz footprint (%s)", mbEv.MBID)
 					if mbEv.EarliestYear > 0 {
