@@ -74,7 +74,10 @@ jobs:
           force-avd-creation: false
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
-            (cd android && ./gradlew --no-daemon connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=io.github.scubadam.humantracks.DocScreenshotInstrumentedTest)
+            (cd android && ./gradlew --no-daemon installDebug installDebugAndroidTest)
+            INSTR_OUT="$(adb shell am instrument -w -e class io.github.scubadam.humantracks.DocScreenshotInstrumentedTest io.github.scubadam.humantracks.test/androidx.test.runner.AndroidJUnitRunner)"
+            echo "${INSTR_OUT}"
+            echo "${INSTR_OUT}" | grep -q "OK (1 test)"
             rm -rf raw-screenshots && mkdir -p raw-screenshots
             adb pull /sdcard/Android/data/io.github.scubadam.humantracks/files/doc-screenshots/. raw-screenshots/
             ls -la raw-screenshots/

@@ -175,10 +175,6 @@ run_android_emulator() {
   fi
 
   (cd android && ./gradlew --no-daemon connectedDebugAndroidTest)
-  rm -rf android/app/build/reports/doc-screenshots
-  mkdir -p android/app/build/reports/doc-screenshots
-  adb pull /sdcard/Android/data/io.github.scubadam.humantracks/files/doc-screenshots/. android/app/build/reports/doc-screenshots/ || true
-  ls -la android/app/build/reports/doc-screenshots/ || true
 }
 
 run_web_screenshots() {
