@@ -133,29 +133,48 @@ class RealPlaybackFlowInstrumentedTest {
 
         sessionThread = HandlerThread("HumanTracksE2EMediaSession").apply { start() }
         val handler = Handler(sessionThread.looper)
-        session = MediaSession(ctx, "HumanTracksE2ESession").apply {
-            @Suppress("DEPRECATION")
-            setFlags(MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
-            setCallback(
-                object : MediaSession.Callback() {
-                    override fun onSkipToNext() {
-                        skipCount.incrementAndGet()
-                        skipLatch.countDown()
-                    }
-                },
-                handler
-            )
-            isActive = true
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            session = MediaSession(ctx, "HumanTracksE2ESession").apply {
+                @Suppress("DEPRECATION")
+                setFlags(MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
+                setCallback(
+                    object : MediaSession.Callback() {
+                        override fun onSkipToNext() {
+                            skipCount.incrementAndGet()
+                            skipLatch.countDown()
+                        }
+                    },
+                    handler
+                )
+                setPlaybackState(
+                    PlaybackState.Builder()
+                        .setActions(
+                            PlaybackState.ACTION_PLAY or
+                                PlaybackState.ACTION_PAUSE or
+                                PlaybackState.ACTION_SKIP_TO_NEXT or
+                                PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                        )
+                        .setState(PlaybackState.STATE_PLAYING, 0L, 1.0f)
+                        .build()
+                )
+                isActive = true
+            }
+            controller = MediaController(ctx, session.sessionToken)
         }
-        controller = MediaController(ctx, session.sessionToken)
+        val stateDeadline = System.currentTimeMillis() + 2_000L
+        while (System.currentTimeMillis() < stateDeadline &&
+            controller.playbackState?.state != PlaybackState.STATE_PLAYING
+        ) {
+            Thread.sleep(15)
+        }
     }
 
     @After
     fun tearDown() {
-        runCatching { scenario?.close() }
-        runCatching { session.release() }
-        runCatching { sessionThread.quitSafely() }
-        runCatching { server.shutdown() }
+        try { scenario?.close() } catch (_: Throwable) {}
+        try { session.release() } catch (_: Throwable) {}
+        try { sessionThread.quitSafely() } catch (_: Throwable) {}
+        try { server.shutdown() } catch (_: Throwable) {}
         AppContainer.resetForTest()
     }
 
@@ -181,15 +200,6 @@ class RealPlaybackFlowInstrumentedTest {
                 maxConsecutiveSkips = 3,
                 cooldownSeconds = 60
             )
-        )
-        container.db.replaceFeed(
-            "mankidev-aimusic",
-            FeedKind.AI_BLOCKLIST,
-            listOf(
-                FeedEntry("mankidev-aimusic", name = "The Velvet Sundown", score = 10),
-                FeedEntry("mankidev-aimusic", name = "Breaking Rust", score = 10)
-            ),
-            System.currentTimeMillis()
         )
         container.setFeedCacheEntriesForTest(
             mapOf(
@@ -267,27 +277,27 @@ class RealPlaybackFlowInstrumentedTest {
         // 4. AI track 1 (503 fallback on MusicBrainz) skips over real Binder IPC.
         skipLatch = CountDownLatch(1)
         playAndWait(service, container, "The Velvet Sundown", "Let it Burn")
-        assertTrue("Expected real onSkipToNext() for Track 1", skipLatch.await(5, TimeUnit.SECONDS))
+        val track1 = container.history.value.firstOrNull()
+        assertTrue("Expected SKIP verdict & skipped=true for Track 1, got $track1", track1?.verdict == "SKIP" && track1.skipped)
+        assertTrue("Expected real onSkipToNext() for Track 1 (history=$track1)", skipLatch.await(5, TimeUnit.SECONDS))
         assertEquals(1, skipCount.get())
-        assertEquals("SKIP", container.history.value.first().verdict)
-        assertTrue(container.history.value.first().skipped)
 
         // 5. AI track 2 (200 with Wikidata + AI tags) STILL skips and never poisons verified_humans.
         skipLatch = CountDownLatch(1)
         playAndWait(service, container, "The Velvet Sundown", "Rivers Run Free")
-        assertTrue("Expected real onSkipToNext() for Track 2", skipLatch.await(5, TimeUnit.SECONDS))
+        val track2 = container.history.value.firstOrNull()
+        assertTrue("Expected SKIP community_blocklist_artist & skipped=true for Track 2, got $track2", track2?.verdict == "SKIP" && track2.matchedRule == "community_blocklist_artist" && track2.skipped)
+        assertTrue("Expected real onSkipToNext() for Track 2 (history=$track2)", skipLatch.await(5, TimeUnit.SECONDS))
         assertEquals(2, skipCount.get())
-        assertEquals("community_blocklist_artist", container.history.value.first().matchedRule)
-        assertTrue(container.history.value.first().skipped)
         assertEquals(2, container.verifiedHumansCount.value)
 
         // 6. AI track 3 (Breaking Rust — disambiguation: "AI artist") skips (3rd consecutive skip).
         skipLatch = CountDownLatch(1)
         playAndWait(service, container, "Breaking Rust", "Walk My Walk")
-        assertTrue("Expected real onSkipToNext() for Track 3", skipLatch.await(5, TimeUnit.SECONDS))
+        val track3 = container.history.value.firstOrNull()
+        assertTrue("Expected SKIP community_blocklist_artist & skipped=true for Track 3, got $track3", track3?.verdict == "SKIP" && track3.matchedRule == "community_blocklist_artist" && track3.skipped)
+        assertTrue("Expected real onSkipToNext() for Track 3 (history=$track3)", skipLatch.await(5, TimeUnit.SECONDS))
         assertEquals(3, skipCount.get())
-        assertEquals("community_blocklist_artist", container.history.value.first().matchedRule)
-        assertTrue(container.history.value.first().skipped)
 
         // 7. AI track 4 triggers 3-skip circuit breaker (SKIP recorded, skipped == false, IPC count stays 3).
         playAndWait(service, container, "The Velvet Sundown", "Dust on the Wind")

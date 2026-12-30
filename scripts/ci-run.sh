@@ -179,7 +179,7 @@ run_android_emulator() {
 
 run_live_canary_go() {
   echo "=== [live-canary-go] Live community feeds & MusicBrainz contract canary (Go) ==="
-  go test -tags=live -v -timeout 5m ./tests -run TestLiveUpstreamCanary
+  go test -tags=live -count=1 -v -timeout 5m ./tests -run TestLiveUpstreamCanary
 }
 
 run_live_canary_android() {
@@ -200,7 +200,7 @@ run_live_canary_android() {
   export ANDROID_HOME="$ah"
   export ANDROID_SDK_ROOT="$ah"
 
-  (cd android && HUMAN_TRACKS_LIVE_TESTS=1 ./gradlew --no-daemon testDebugUnitTest --tests io.github.scubadam.humantracks.LiveUpstreamCanaryTest)
+  (cd android && HUMAN_TRACKS_LIVE_TESTS=1 ./gradlew --no-daemon :app:testDebugUnitTest --rerun --tests io.github.scubadam.humantracks.LiveUpstreamCanaryTest)
 }
 
 case "$TASK" in

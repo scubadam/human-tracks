@@ -43,7 +43,7 @@ class LiveUpstreamCanaryTest {
             .build()
         val mbHttp = http.newBuilder()
             .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
             .build()
 
         try {
@@ -67,6 +67,7 @@ class LiveUpstreamCanaryTest {
                 val wantMin = minCounts[desc.id] ?: 1
                 assertTrue("Feed ${desc.id} parsed ${parsed.size} entries (expected >= $wantMin)", parsed.size >= wantMin)
                 db.replaceFeed(desc.id, desc.kind, parsed, now)
+                println("live feed ${desc.id} OK: ${parsed.size} entries")
             }
             assertNotNull(
                 "Expected 'The Velvet Sundown' in live AI_BLOCKLIST feeds",
@@ -99,6 +100,7 @@ class LiveUpstreamCanaryTest {
             for (aiArtist in listOf("The Velvet Sundown", "Breaking Rust", "Xania Monet")) {
                 val ev = memoMb.lookupArtist(aiArtist)
                 assertNotNull("MusicBrainz returned null for AI canary $aiArtist", ev)
+                println("AI canary '$aiArtist' OK: $ev")
                 assertFalse("AI canary $aiArtist falsely verified as human: $ev", VerdictEngine.isVerifiedHumanEvidence(ev!!, 2023))
                 assertFalse("AI canary $aiArtist falsely protected as homonym: $ev", VerdictEngine.isProtectedHomonymEvidence(ev, 2023))
 
@@ -116,6 +118,7 @@ class LiveUpstreamCanaryTest {
             for (humanArtist in listOf("Portishead", "Morcheeba")) {
                 val ev = memoMb.lookupArtist(humanArtist)
                 assertNotNull("MusicBrainz returned null for human canary $humanArtist", ev)
+                println("pre-2023 human canary '$humanArtist' OK: $ev")
                 assertFalse(ev!!.aiTagged)
                 assertTrue("Expected pre-2023 year for $humanArtist, got $ev", ev.earliestYear in 1 until 2023)
 
@@ -132,6 +135,7 @@ class LiveUpstreamCanaryTest {
             // Modern >=2023 human: verify via trusted music platform links, persist, and short-circuit Play 2.
             val katseyeEv = memoMb.lookupArtist("KATSEYE")
             assertNotNull("MusicBrainz returned null for KATSEYE", katseyeEv)
+            println("modern human canary 'KATSEYE' OK: $katseyeEv")
             assertFalse(katseyeEv!!.aiTagged)
             assertTrue("Expected trusted human links for KATSEYE, got $katseyeEv", katseyeEv.hasHumanLinks)
 

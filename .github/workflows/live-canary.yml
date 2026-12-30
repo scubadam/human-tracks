@@ -85,3 +85,12 @@ jobs:
             -v human-tracks-gradle-cache:/root/.gradle \
             human-tracks-android-dev:ci \
             ./scripts/ci-run.sh live-canary-android
+
+      - name: Upload Android Canary Test Reports
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-live-canary-reports
+          path: android/app/build/reports/tests/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14

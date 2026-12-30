@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -143,7 +144,7 @@ class MusicBrainzClient(
                 .build()
 
             var retryWaitMs: Long? = null
-            val parsed = runCatching {
+            val parsed = try {
                 client.newCall(req).execute().use { resp ->
                     if (resp.isSuccessful) {
                         val source = resp.body.source()
@@ -165,7 +166,14 @@ class MusicBrainzClient(
                     }
                     null
                 }
-            }.getOrNull()
+            } catch (_: IOException) {
+                if (attempt < attempts) {
+                    retryWaitMs = if (retryBaseDelayMs <= 0L) 0L else retryBaseDelayMs * attempt
+                }
+                null
+            } catch (_: Exception) {
+                null
+            }
 
             if (parsed != null) return parsed
             val waitMs = retryWaitMs

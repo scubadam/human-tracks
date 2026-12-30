@@ -309,6 +309,13 @@ func (c *Client) doGetJSONOnce(ctx context.Context, path string, out any, attemp
 	req.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if ctx.Err() == nil {
+			var wait time.Duration
+			if baseDelay > 0 {
+				wait = baseDelay * time.Duration(attempt)
+			}
+			return wait, true, err
+		}
 		return 0, false, err
 	}
 	defer resp.Body.Close()
