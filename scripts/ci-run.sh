@@ -175,6 +175,22 @@ run_android_emulator() {
   fi
 
   (cd android && ./gradlew --no-daemon connectedDebugAndroidTest)
+  rm -rf android/app/build/reports/doc-screenshots
+  mkdir -p android/app/build/reports/doc-screenshots
+  adb pull /sdcard/Android/data/io.github.scubadam.humantracks/files/doc-screenshots/. android/app/build/reports/doc-screenshots/ || true
+  ls -la android/app/build/reports/doc-screenshots/ || true
+}
+
+run_web_screenshots() {
+  echo "=== [web-screenshots] Capture Web UI screenshots via mock-ecosystem & headless Chrome ==="
+  local pw_dir="${PLAYWRIGHT_DIR:-/tmp/ht-playwright}"
+  local out_dir="${WEB_SCREENSHOTS_OUT:-build/doc-screenshots-web}"
+  if [[ ! -d "${pw_dir}/node_modules/playwright-core" ]]; then
+    mkdir -p "${pw_dir}"
+    npm --prefix "${pw_dir}" install --no-save playwright-core@1.51.0
+  fi
+  PLAYWRIGHT_MODULE_DIR="${pw_dir}/node_modules/playwright-core" \
+    node scripts/capture-web-screenshots.mjs --out-dir "${out_dir}"
 }
 
 run_live_canary_go() {
@@ -225,6 +241,9 @@ case "$TASK" in
   live-canary-android)
     run_live_canary_android
     ;;
+  web-screenshots)
+    run_web_screenshots
+    ;;
   live-canary)
     run_live_canary_go
     run_live_canary_android
@@ -236,7 +255,7 @@ case "$TASK" in
     run_android
     ;;
   *)
-    echo "Usage: $0 {hygiene|backend|integration|android|android-emulator|live-canary|live-canary-go|live-canary-android|all}"
+    echo "Usage: $0 {hygiene|backend|integration|android|android-emulator|web-screenshots|live-canary|live-canary-go|live-canary-android|all}"
     exit 2
     ;;
 esac
