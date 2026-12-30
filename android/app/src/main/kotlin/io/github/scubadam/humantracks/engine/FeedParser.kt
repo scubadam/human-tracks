@@ -35,18 +35,23 @@ data class FeedEntry(
     val score: Int = 10
 )
 
+interface FeedLookup {
+    fun lookupArtist(artist: String, minScore: Int): FeedEntry?
+    fun lookupChannel(channelIdOrHandle: String, minScore: Int): FeedEntry?
+}
+
 class FeedIndex(
     private val byArtist: Map<String, FeedEntry> = emptyMap(),
     private val byChannel: Map<String, FeedEntry> = emptyMap()
-) {
-    fun lookupArtist(artist: String, minScore: Int): FeedEntry? {
+) : FeedLookup {
+    override fun lookupArtist(artist: String, minScore: Int): FeedEntry? {
         val key = ArtistNormalizer.artistKey(artist)
         if (key.isEmpty()) return null
         val entry = byArtist[key] ?: return null
         return if (entry.score >= minScore) entry else null
     }
 
-    fun lookupChannel(channelIdOrHandle: String, minScore: Int): FeedEntry? {
+    override fun lookupChannel(channelIdOrHandle: String, minScore: Int): FeedEntry? {
         val key = ArtistNormalizer.channelKey(channelIdOrHandle)
         if (key.isEmpty()) return null
         val entry = byChannel[key] ?: return null

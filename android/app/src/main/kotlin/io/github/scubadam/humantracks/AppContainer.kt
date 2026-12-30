@@ -1,12 +1,13 @@
 package io.github.scubadam.humantracks
 
 import android.content.Context
+import io.github.scubadam.humantracks.data.HumanTracksDatabase
 import io.github.scubadam.humantracks.data.PreferencesStore
 import io.github.scubadam.humantracks.engine.ArtistNormalizer
 import io.github.scubadam.humantracks.engine.FeedDescriptor
 import io.github.scubadam.humantracks.engine.FeedEntry
-import io.github.scubadam.humantracks.engine.FeedIndex
 import io.github.scubadam.humantracks.engine.FeedKind
+import io.github.scubadam.humantracks.engine.FeedLookup
 import io.github.scubadam.humantracks.engine.FeedParser
 import io.github.scubadam.humantracks.engine.HistoryEntry
 import io.github.scubadam.humantracks.engine.MusicBrainzClient
@@ -15,6 +16,7 @@ import io.github.scubadam.humantracks.engine.RemoteServerClient
 import io.github.scubadam.humantracks.engine.TrackInput
 import io.github.scubadam.humantracks.engine.VerdictEngine
 import io.github.scubadam.humantracks.engine.VerdictResult
+import io.github.scubadam.humantracks.service.FeedSyncScheduler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -24,18 +26,16 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URI
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 
 class AppContainer private constructor(context: Context) {
-    val store = PreferencesStore(context.applicationContext)
+    private val appContext = context.applicationContext
+    val store = PreferencesStore(appContext)
+    val db = HumanTracksDatabase(appContext)
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
-
-    private val feedBySource = store.loadFeedsBySource().toMutableMap()
-    private val feedIndexRef = AtomicReference(FeedIndex())
-    private val allowFeedIndexRef = AtomicReference(FeedIndex())
 
     private val mbHttpClient = httpClient.newBuilder()
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
@@ -46,17 +46,18 @@ class AppContainer private constructor(context: Context) {
         .readTimeout(1500, TimeUnit.MILLISECONDS)
         .build()
 
-    val engine = VerdictEngine(
-        feedProvider = { feedIndexRef.get() },
-        musicBrainz = MusicBrainzClient(client = mbHttpClient),
-        remoteServer = RemoteServerClient(client = remoteHttpClient),
-        allowFeedProvider = { allowFeedIndexRef.get() }
-    )
-
     private val _policy = MutableStateFlow(store.loadPolicy())
     val policy: StateFlow<PolicyConfig> = _policy.asStateFlow()
 
-    private val _history = MutableStateFlow(store.loadHistory())
+    val engine = VerdictEngine(
+        feedProvider = { db.asFeedLookup(FeedKind.AI_BLOCKLIST) { _policy.value.disabledFeeds } },
+        musicBrainz = MusicBrainzClient(client = mbHttpClient),
+        remoteServer = RemoteServerClient(client = remoteHttpClient),
+        allowFeedProvider = { db.asFeedLookup(FeedKind.HUMAN_ALLOWLIST) { _policy.value.disabledFeeds } },
+        cacheStore = db.asVerdictCacheStore()
+    )
+
+    private val _history = MutableStateFlow<List<HistoryEntry>>(emptyList())
     val history: StateFlow<List<HistoryEntry>> = _history.asStateFlow()
 
     private val _feedStats = MutableStateFlow(FeedStats())
@@ -66,7 +67,10 @@ class AppContainer private constructor(context: Context) {
     val nowPlaying: StateFlow<String> = _nowPlaying.asStateFlow()
 
     init {
+        store.migrateLegacyFilesIfPresent(db, _policy.value)
+        _history.value = db.loadHistory(_policy.value.maxHistoryEntries)
         rebuildFeedState(_policy.value, store.lastFeedsSyncMs(), "")
+        FeedSyncScheduler.syncSchedule(appContext, _policy.value)
     }
 
     data class FeedSourceStat(
@@ -99,6 +103,7 @@ class AppContainer private constructor(context: Context) {
     fun updatePolicy(next: PolicyConfig) {
         store.savePolicy(next)
         _policy.value = next
+        FeedSyncScheduler.syncSchedule(appContext, next)
         rebuildFeedState(next, _feedStats.value.lastSyncedMs, _feedStats.value.lastStatus)
         engine.invalidateCache()
     }
@@ -139,11 +144,7 @@ class AppContainer private constructor(context: Context) {
         val cleaned = url.trim()
         val id = customFeedId(cleaned, kind)
         val cur = _policy.value
-        val snapshot = synchronized(feedBySource) {
-            feedBySource.remove(id)
-            feedBySource.toMap()
-        }
-        store.saveFeedsBySource(snapshot, _feedStats.value.lastSyncedMs)
+        db.deleteFeed(id)
         val next = when (kind) {
             FeedKind.AI_BLOCKLIST -> cur.copy(
                 customFeedUrls = cur.customFeedUrls.filterNot { it.trim() == cleaned },
@@ -196,19 +197,13 @@ class AppContainer private constructor(context: Context) {
     fun recordHistory(entry: HistoryEntry) {
         val curPol = _policy.value
         if (!curPol.keepHistory) return
-        val updated = synchronized(this) {
-            val next = (listOf(entry) + _history.value).take(curPol.maxHistoryEntries)
-            _history.value = next
-            next
-        }
-        store.saveHistory(updated)
+        db.appendHistory(entry, curPol.maxHistoryEntries)
+        _history.value = db.loadHistory(curPol.maxHistoryEntries)
     }
 
     fun clearHistory() {
-        synchronized(this) {
-            _history.value = emptyList()
-        }
-        store.clearHistory()
+        db.clearHistory()
+        _history.value = emptyList()
     }
 
     suspend fun checkArtistPreview(artist: String): VerdictResult {
@@ -230,6 +225,7 @@ class AppContainer private constructor(context: Context) {
 
         val errors = mutableListOf<String>()
         var updatedAny = false
+        val now = System.currentTimeMillis()
         for ((desc, _) in enabledDescriptors) {
             runCatching {
                 val req = Request.Builder()
@@ -242,9 +238,8 @@ class AppContainer private constructor(context: Context) {
                     FeedParser.parse(desc.id, desc.format, body)
                 }
             }.onSuccess { parsed ->
-                synchronized(feedBySource) {
-                    feedBySource[desc.id] = parsed
-                }
+                // Write each feed directly to SQLite so raw lists never accumulate in RAM.
+                db.replaceFeed(desc.id, desc.kind, parsed, now)
                 updatedAny = true
             }.onFailure { err ->
                 errors.add("${desc.title}: ${err.message}")
@@ -252,15 +247,13 @@ class AppContainer private constructor(context: Context) {
         }
 
         if (updatedAny) {
-            val snapshot = synchronized(feedBySource) { feedBySource.toMap() }
-            val now = System.currentTimeMillis()
-            store.saveFeedsBySource(snapshot, now)
+            store.saveLastFeedsSyncMs(now)
             val stats = rebuildFeedState(curPol, now, "")
             val status = if (errors.isEmpty()) {
                 "Synced ${stats.artists} AI artists / ${stats.channels} channels" +
                     if (stats.allowArtists > 0) " · ${stats.allowArtists} verified human" else ""
             } else {
-                "Synced with ${errors.size} warning(s) (kept previous cache for failed feeds)"
+                "Synced with ${errors.size} warning(s) (kept previous DB entries for failed feeds)"
             }
             _feedStats.value = _feedStats.value.copy(lastStatus = status)
             engine.invalidateCache()
@@ -273,29 +266,30 @@ class AppContainer private constructor(context: Context) {
         status
     }
 
-    internal fun activeBlockFeedIndex(): FeedIndex = feedIndexRef.get()
-    internal fun activeAllowFeedIndex(): FeedIndex = allowFeedIndexRef.get()
+    internal fun activeBlockFeedIndex(): FeedLookup =
+        db.asFeedLookup(FeedKind.AI_BLOCKLIST) { _policy.value.disabledFeeds }
+
+    internal fun activeAllowFeedIndex(): FeedLookup =
+        db.asFeedLookup(FeedKind.HUMAN_ALLOWLIST) { _policy.value.disabledFeeds }
 
     internal fun setFeedCacheEntriesForTest(entriesBySource: Map<String, List<FeedEntry>>) {
-        synchronized(feedBySource) {
-            feedBySource.clear()
-            feedBySource.putAll(entriesBySource)
+        db.clearAllFeeds()
+        val now = System.currentTimeMillis()
+        for ((feedId, entries) in entriesBySource) {
+            val kind = if (feedId.startsWith("custom-allow-")) FeedKind.HUMAN_ALLOWLIST else FeedKind.AI_BLOCKLIST
+            db.replaceFeed(feedId, kind, entries, now)
         }
         rebuildFeedState(_policy.value, _feedStats.value.lastSyncedMs, _feedStats.value.lastStatus)
         engine.invalidateCache()
     }
 
     private fun rebuildFeedState(pol: PolicyConfig, lastSyncedMs: Long, lastStatus: String): FeedStats {
-        val snapshot = synchronized(feedBySource) { feedBySource.toMap() }
-        val blockMerged = mutableListOf<FeedEntry>()
-        val allowMerged = mutableListOf<FeedEntry>()
+        val metaBySource = db.loadFeedSourceMeta()
         val sourceStats = mutableListOf<FeedSourceStat>()
 
         for ((desc, isCustom) in allDescriptors(pol)) {
             val enabled = !pol.disabledFeeds.contains(desc.id)
-            val entries = snapshot[desc.id]
-            val synced = snapshot.containsKey(desc.id)
-            val (ac, cc) = if (entries != null) FeedIndex.countStats(entries) else (0 to 0)
+            val meta = metaBySource[desc.id]
             sourceStats.add(
                 FeedSourceStat(
                     id = desc.id,
@@ -306,29 +300,20 @@ class AppContainer private constructor(context: Context) {
                     kind = desc.kind,
                     isCustom = isCustom,
                     enabled = enabled,
-                    artistCount = ac,
-                    channelCount = cc,
-                    synced = synced
+                    artistCount = meta?.artistCount ?: 0,
+                    channelCount = meta?.channelCount ?: 0,
+                    synced = meta != null
                 )
             )
-            if (enabled && entries != null) {
-                if (desc.kind == FeedKind.HUMAN_ALLOWLIST) {
-                    allowMerged.addAll(entries)
-                } else {
-                    blockMerged.addAll(entries)
-                }
-            }
         }
 
-        val blockIdx = FeedIndex.fromEntries(blockMerged)
-        val allowIdx = FeedIndex.fromEntries(allowMerged)
-        feedIndexRef.set(blockIdx)
-        allowFeedIndexRef.set(allowIdx)
+        val (blockArtists, blockChannels) = db.activeTotals(FeedKind.AI_BLOCKLIST, pol.disabledFeeds)
+        val (allowArtists, _) = db.activeTotals(FeedKind.HUMAN_ALLOWLIST, pol.disabledFeeds)
 
         val stats = FeedStats(
-            artists = blockIdx.artistCount,
-            channels = blockIdx.channelCount,
-            allowArtists = allowIdx.artistCount,
+            artists = blockArtists,
+            channels = blockChannels,
+            allowArtists = allowArtists,
             lastSyncedMs = lastSyncedMs,
             lastStatus = lastStatus,
             sources = sourceStats
@@ -417,6 +402,13 @@ class AppContainer private constructor(context: Context) {
         fun get(context: Context): AppContainer {
             return instance ?: synchronized(this) {
                 instance ?: AppContainer(context).also { instance = it }
+            }
+        }
+
+        internal fun resetForTest() {
+            synchronized(this) {
+                instance?.db?.close()
+                instance = null
             }
         }
     }

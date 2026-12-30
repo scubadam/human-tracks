@@ -58,7 +58,9 @@ data class PolicyConfig(
     val blockPatterns: List<String> = emptyList(),
     val customFeedUrls: List<String> = emptyList(),
     val customAllowFeedUrls: List<String> = emptyList(),
-    val disabledFeeds: Set<String> = emptySet()
+    val disabledFeeds: Set<String> = emptySet(),
+    val autoSyncEnabled: Boolean = true,
+    val autoSyncWifiOnly: Boolean = true
 )
 
 @Serializable
