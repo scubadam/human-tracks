@@ -61,7 +61,7 @@ jobs:
           echo "ANDROID_EMULATOR_ARCH=${ANDROID_EMULATOR_ARCH}" >> "$GITHUB_OUTPUT"
 
       - name: Cache AVD Snapshot
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.android/avd
           key: avd-${{ steps.env.outputs.ANDROID_EMULATOR_API }}-${{ steps.env.outputs.ANDROID_EMULATOR_TARGET }}-${{ steps.env.outputs.ANDROID_EMULATOR_ARCH }}

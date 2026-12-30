@@ -1,12 +1,22 @@
 package io.github.scubadam.humantracks.engine
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class VerdictEngineTest {
     @Test
@@ -155,6 +165,651 @@ class VerdictEngineTest {
             assertEquals(reqCountBefore, server.requestCount)
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun verifiedHumanCacheShortCircuitsPreAndPost2023RespectsOverridesAndCollabs() = runTest {
+        val verifiedStore = InMemoryVerifiedHumanStore()
+        val mbCalls = AtomicInteger(0)
+        val mb = object : MusicBrainzLookup {
+            override suspend fun lookupArtist(artist: String): HumanEvidence? {
+                mbCalls.incrementAndGet()
+                return when (artist.lowercase()) {
+                    "classic human" -> HumanEvidence(found = true, mbid = "mb-old", earliestYear = 1998, hasHumanLinks = false)
+                    "modern band" -> HumanEvidence(found = true, mbid = "mb-new", earliestYear = 2025, hasHumanLinks = true)
+                    else -> HumanEvidence(found = false)
+                }
+            }
+        }
+        val blockFeed = FeedIndex.fromEntries(
+            listOf(
+                FeedEntry("ai-feed", name = "Classic Human", channelId = "UC0000000000000000000011", score = 10),
+                FeedEntry("ai-feed", name = "Modern Band", score = 10),
+                FeedEntry("ai-feed", name = "Pure Bot", score = 10)
+            )
+        )
+        val engine = VerdictEngine(
+            feedProvider = { blockFeed },
+            musicBrainz = mb,
+            verifiedHumanStore = verifiedStore
+        )
+
+        // First checks verify via MusicBrainz and persist both pre-2023 and >=2023 trusted-profile humans.
+        assertEquals("protected_human_homonym", engine.evaluate(TrackInput(artist = "Classic Human"), PolicyConfig()).matchedRule)
+        assertEquals("protected_human_homonym", engine.evaluate(TrackInput(artist = "Modern Band", source = VerdictEngine.SOURCE_PREVIEW), PolicyConfig()).matchedRule)
+        assertEquals(2, mbCalls.get())
+        assertEquals(2, verifiedStore.count())
+
+        // invalidateCache() must NOT clear verified_humans; both now short-circuit AI name checks & MB.
+        engine.invalidateCache()
+        val cachedOld = engine.evaluate(TrackInput(artist = "Classic Human"), PolicyConfig())
+        assertEquals("ALLOW", cachedOld.verdict)
+        assertEquals("verified_human_cached", cachedOld.matchedRule)
+        assertTrue(cachedOld.cached)
+
+        val cachedModern = engine.evaluate(TrackInput(artist = "Modern Band"), PolicyConfig())
+        assertEquals("ALLOW", cachedModern.verdict)
+        assertEquals("verified_human_cached", cachedModern.matchedRule)
+        assertTrue(cachedModern.cached)
+        assertEquals(2, mbCalls.get())
+
+        // Collab safety: verified artist + blocked bot still skips the bot.
+        val collab = engine.evaluate(TrackInput(artist = "Classic Human feat. Pure Bot"), PolicyConfig())
+        assertEquals("SKIP", collab.verdict)
+        assertEquals("community_blocklist_artist", collab.matchedRule)
+        assertEquals(3, mbCalls.get())
+
+        // Overrides still win over cached verified humans.
+        assertEquals(
+            "user_blocklist",
+            engine.evaluate(TrackInput(artist = "Classic Human"), PolicyConfig(blockArtists = listOf("Classic Human"))).matchedRule
+        )
+        assertEquals(
+            "ai_disclosure_tag",
+            engine.evaluate(TrackInput(artist = "Classic Human", title = "Demo (Made with Suno)"), PolicyConfig()).matchedRule
+        )
+        assertEquals(
+            "community_blocklist_channel",
+            engine.evaluate(TrackInput(artist = "Classic Human", channelId = "UC0000000000000000000011"), PolicyConfig()).matchedRule
+        )
+
+        // clearVerifiedHumans() wipes permanent cache so next check hits MusicBrainz again.
+        engine.clearVerifiedHumans()
+        assertEquals(0, verifiedStore.count())
+        assertEquals("protected_human_homonym", engine.evaluate(TrackInput(artist = "Classic Human"), PolicyConfig()).matchedRule)
+        assertEquals(4, mbCalls.get())
+    }
+
+    @Test
+    fun remoteServerVerifiedHumanCachesAndConservativePlaybackSkipsSyncLookup() = runTest {
+        var remoteOnline = true
+        val remote = object : RemoteVerdictSource {
+            override suspend fun check(serverUrl: String, apiToken: String, input: TrackInput): VerdictResult? {
+                if (!remoteOnline) return null
+                return VerdictResult(
+                    artist = input.artist,
+                    title = input.title,
+                    verdict = "ALLOW",
+                    action = "none",
+                    matchedRule = "verified_human_footprint",
+                    reasons = listOf("verified by remote server"),
+                    fromRemoteServer = true
+                )
+            }
+        }
+        val mbCalls = AtomicInteger(0)
+        val enriched = mutableListOf<String>()
+        val verifiedStore = InMemoryVerifiedHumanStore()
+        val engine = VerdictEngine(
+            feedProvider = { FeedIndex() },
+            musicBrainz = object : MusicBrainzLookup {
+                override suspend fun lookupArtist(artist: String): HumanEvidence? {
+                    mbCalls.incrementAndGet()
+                    return HumanEvidence(found = false)
+                }
+            },
+            remoteServer = remote,
+            verifiedHumanStore = verifiedStore,
+            onUnverifiedArtistForBackgroundEnrich = { artist, _ -> enriched.add(artist) }
+        )
+
+        // Remote verified human gets persisted permanently and short-circuits offline.
+        val policyWithServer = PolicyConfig(serverUrl = "http://127.0.0.1:8080")
+        assertEquals(
+            "verified_human_footprint",
+            engine.evaluate(TrackInput(artist = "Server Verified"), policyWithServer).matchedRule
+        )
+        remoteOnline = false
+        val offline = engine.evaluate(TrackInput(artist = "Server Verified"), policyWithServer)
+        assertEquals("ALLOW", offline.verdict)
+        assertEquals("verified_human_cached", offline.matchedRule)
+        assertEquals(0, mbCalls.get())
+
+        // Conservative playback returns immediately without sync MB call and triggers background enricher.
+        val unlisted = engine.evaluate(TrackInput(artist = "Unlisted Band"), PolicyConfig(mode = DetectionMode.CONSERVATIVE))
+        assertEquals("ALLOW", unlisted.verdict)
+        assertEquals("conservative_allow_unlisted", unlisted.matchedRule)
+        assertEquals(0, mbCalls.get())
+        assertEquals(listOf("Unlisted Band"), enriched)
+
+        // Strict mode and manual preview still query MusicBrainz synchronously.
+        engine.evaluate(TrackInput(artist = "Preview Band", source = VerdictEngine.SOURCE_PREVIEW), PolicyConfig(mode = DetectionMode.CONSERVATIVE))
+        assertEquals(1, mbCalls.get())
+        engine.evaluate(TrackInput(artist = "Strict Band"), PolicyConfig(mode = DetectionMode.STRICT))
+        assertEquals(2, mbCalls.get())
+    }
+
+    @Test
+    fun musicBrainzClientRetries503WithRetryAfterHeader() = runTest {
+        val server = MockWebServer()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(503)
+                .setHeader("Retry-After", "1")
+                .setBody("""{"error":"busy"}""")
+        )
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{"artists":[{"id":"mb-retry","name":"Retry Band","score":100,"life-span":{"begin":"2010"}}]}""")
+        )
+        server.start()
+        try {
+            val client = MusicBrainzClient(
+                baseUrl = server.url("/").toString(),
+                minGapMs = 0L,
+                maxRetryAttempts = 2,
+                retryBaseDelayMs = 0L
+            )
+            val ev = client.lookupArtist("Retry Band")
+            assertNotNull(ev)
+            assertTrue(ev!!.found)
+            assertEquals(2010, ev.earliestYear)
+            assertEquals(2, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun enricherRetries503PersistsPreAndPost2023DedupsAndCachesNotFound() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val verifiedStore = InMemoryVerifiedHumanStore()
+            val cacheStore = InMemoryVerdictCacheStore()
+            val calls = AtomicInteger(0)
+            val savedLatch = CountDownLatch(2)
+            val mb = object : MusicBrainzLookup {
+                override suspend fun lookupArtist(artist: String): HumanEvidence? {
+                    val n = calls.incrementAndGet()
+                    return when (artist) {
+                        "Flaky Pre2023" -> if (n == 1) null else HumanEvidence(found = true, mbid = "mb-f1", earliestYear = 2003)
+                        "Modern Trusted" -> HumanEvidence(found = true, mbid = "mb-m1", earliestYear = 2025, hasHumanLinks = true)
+                        else -> HumanEvidence(found = false)
+                    }
+                }
+            }
+            val enricher = MusicBrainzEnricher(
+                musicBrainz = mb,
+                verifiedHumanStore = verifiedStore,
+                verdictCacheStore = cacheStore,
+                scope = scope,
+                onVerifiedSaved = { savedLatch.countDown() },
+                retryDelaysMs = listOf(10L, 10L)
+            )
+            val policy = PolicyConfig()
+
+            // Duplicate enqueue calls for same artist run only one background fetch sequence.
+            enricher.enqueue("Flaky Pre2023", policy)
+            enricher.enqueue("flaky pre2023", policy)
+            enricher.enqueue("Modern Trusted", policy)
+            assertTrue("Timed out waiting for async enrichment", savedLatch.await(5, TimeUnit.SECONDS))
+            assertEquals(2, verifiedStore.count())
+            assertEquals(2003, verifiedStore.get("flaky pre2023")?.earliestYear)
+            assertTrue(verifiedStore.get("modern trusted")?.hasHumanLinks == true)
+
+            // Definitive not-found gets cached in 24h verdict cache so repeat enqueue does nothing.
+            enricher.enqueue("Ghost Artist", policy)
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < deadline &&
+                cacheStore.get(VerdictEngine.CACHE_NS_VERDICT, "ghost artist", System.currentTimeMillis(), 86_400_000L) == null
+            ) {
+                Thread.sleep(15)
+            }
+            assertNotNull(cacheStore.get(VerdictEngine.CACHE_NS_VERDICT, "ghost artist", System.currentTimeMillis(), 86_400_000L))
+            val callsAfterNotFound = calls.get()
+            enricher.enqueue("Ghost Artist", policy)
+            Thread.sleep(50)
+            assertEquals(callsAfterNotFound, calls.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun post2023ArtistInMusicBrainzWithoutHumanLinksIsNotVerifiedOrCached() = runTest {
+        val verifiedStore = InMemoryVerifiedHumanStore()
+        val cacheStore = InMemoryVerdictCacheStore()
+        val mbCalls = AtomicInteger(0)
+        val mb = object : MusicBrainzLookup {
+            override suspend fun lookupArtist(artist: String): HumanEvidence? {
+                mbCalls.incrementAndGet()
+                return HumanEvidence(found = true, mbid = "mb-ai", earliestYear = 2025, hasHumanLinks = false)
+            }
+        }
+        val blockFeed = FeedIndex.fromEntries(listOf(FeedEntry("ai-feed", name = "Cataloged AI Band", score = 10)))
+        val engine = VerdictEngine(
+            feedProvider = { blockFeed },
+            musicBrainz = mb,
+            cacheStore = cacheStore,
+            verifiedHumanStore = verifiedStore
+        )
+
+        // Blocklist collision: skipped, never saved to verified_humans, 2nd call hits CACHE_NS_HOMONYM.
+        val blockedFirst = engine.evaluate(TrackInput(artist = "Cataloged AI Band"), PolicyConfig())
+        assertEquals("SKIP", blockedFirst.verdict)
+        assertEquals("community_blocklist_artist", blockedFirst.matchedRule)
+        assertFalse(blockedFirst.cached)
+        assertEquals(0, verifiedStore.count())
+        assertEquals(1, mbCalls.get())
+
+        val blockedSecond = engine.evaluate(TrackInput(artist = "Cataloged AI Band"), PolicyConfig())
+        assertEquals("SKIP", blockedSecond.verdict)
+        assertEquals("community_blocklist_artist", blockedSecond.matchedRule)
+        assertTrue(blockedSecond.cached)
+        assertEquals(1, mbCalls.get())
+
+        // Unlisted in STRICT mode: skipped, never saved to verified_humans, 2nd call hits CACHE_NS_VERDICT.
+        val strictFirst = engine.evaluate(TrackInput(artist = "Unlisted AI Band"), PolicyConfig(mode = DetectionMode.STRICT))
+        assertEquals("SKIP", strictFirst.verdict)
+        assertEquals("strict_unverified_artist", strictFirst.matchedRule)
+        assertFalse(strictFirst.cached)
+        assertEquals(0, verifiedStore.count())
+        assertEquals(2, mbCalls.get())
+
+        val strictSecond = engine.evaluate(TrackInput(artist = "Unlisted AI Band"), PolicyConfig(mode = DetectionMode.STRICT))
+        assertEquals("SKIP", strictSecond.verdict)
+        assertEquals("strict_unverified_artist", strictSecond.matchedRule)
+        assertTrue(strictSecond.cached)
+        assertEquals(2, mbCalls.get())
+
+        // Unlisted in SOURCE_PREVIEW (CONSERVATIVE): allowed but still NOT saved to verified_humans.
+        val preview = engine.evaluate(
+            TrackInput(artist = "Preview AI Band", source = VerdictEngine.SOURCE_PREVIEW),
+            PolicyConfig(mode = DetectionMode.CONSERVATIVE)
+        )
+        assertEquals("ALLOW", preview.verdict)
+        assertEquals("conservative_allow_unlisted", preview.matchedRule)
+        assertEquals(0, verifiedStore.count())
+        assertEquals(3, mbCalls.get())
+    }
+
+    @Test
+    fun verifiedHumanShortCircuitHonorsPolicyGatesCutoffCollabsAndHomonymEdgeCases() = runTest {
+        val verifiedStore = InMemoryVerifiedHumanStore()
+        val cacheStore = InMemoryVerdictCacheStore()
+        val mbCalls = AtomicInteger(0)
+        val enriched = mutableListOf<String>()
+        var flakyReturnsNull = true
+        val mb = object : MusicBrainzLookup {
+            override suspend fun lookupArtist(artist: String): HumanEvidence? {
+                mbCalls.incrementAndGet()
+                return when (artist.lowercase()) {
+                    "classic homonym" -> if (flakyReturnsNull) null else HumanEvidence(found = true, mbid = "mb-ch", earliestYear = 1998)
+                    else -> HumanEvidence(found = false)
+                }
+            }
+        }
+        val blockFeed = FeedIndex.fromEntries(
+            listOf(
+                FeedEntry("ai-feed", name = "Artist 2021", score = 10),
+                FeedEntry("ai-feed", name = "Modern Band", score = 10),
+                FeedEntry("ai-feed", name = "Remote Artist", score = 10),
+                FeedEntry("ai-feed", name = "Classic Homonym", score = 10),
+                FeedEntry("ai-feed", name = "Pure Bot", score = 10)
+            )
+        )
+        val engine = VerdictEngine(
+            feedProvider = { blockFeed },
+            musicBrainz = mb,
+            cacheStore = cacheStore,
+            verifiedHumanStore = verifiedStore,
+            onUnverifiedArtistForBackgroundEnrich = { artist, _ -> enriched.add(artist) }
+        )
+
+        // Empty artist and blank channel return empty_artist immediately.
+        val empty = engine.evaluate(TrackInput(artist = "", title = "Unknown"), PolicyConfig())
+        assertEquals("ALLOW", empty.verdict)
+        assertEquals("empty_artist", empty.matchedRule)
+        assertEquals(0, mbCalls.get())
+
+        // Seed verified_humans with 2021 pre-cutoff, >=2023 trusted profile, and remote_server records.
+        verifiedStore.put(VerifiedHumanRecord("artist 2021", "Artist 2021", mbid = "mb-21", earliestYear = 2021, hasHumanLinks = false))
+        verifiedStore.put(VerifiedHumanRecord("modern band", "Modern Band", mbid = "mb-mod", earliestYear = 2025, hasHumanLinks = true))
+        verifiedStore.put(VerifiedHumanRecord("remote artist", "Remote Artist", source = VerdictEngine.SOURCE_REMOTE_SERVER))
+
+        // Policy gates: musicBrainzEnabled=false and BLOCKLIST_ONLY bypass Step 5b and skip background enrichment.
+        assertEquals(
+            "community_blocklist_artist",
+            engine.evaluate(TrackInput(artist = "Artist 2021"), PolicyConfig(musicBrainzEnabled = false)).matchedRule
+        )
+        assertEquals(
+            "community_blocklist_artist",
+            engine.evaluate(TrackInput(artist = "Artist 2021"), PolicyConfig(mode = DetectionMode.BLOCKLIST_ONLY)).matchedRule
+        )
+        engine.evaluate(TrackInput(artist = "Unlisted Gate"), PolicyConfig(mode = DetectionMode.BLOCKLIST_ONLY))
+        assertEquals(0, mbCalls.get())
+        assertTrue(enriched.isEmpty())
+
+        // Tightened cutoff year (2020) invalidates year-only 2021 record, while trusted-profile and remote still pass.
+        val tightPolicy = PolicyConfig(humanCutoffYear = 2020, protectKnownHumanHomonyms = false)
+        assertEquals("community_blocklist_artist", engine.evaluate(TrackInput(artist = "Artist 2021"), tightPolicy).matchedRule)
+        assertEquals("verified_human_cached", engine.evaluate(TrackInput(artist = "Modern Band"), tightPolicy).matchedRule)
+        assertEquals("verified_human_cached", engine.evaluate(TrackInput(artist = "Remote Artist"), tightPolicy).matchedRule)
+        assertEquals(0, mbCalls.get())
+
+        // Collab with both artists verified short-circuits; PRIMARY_ONLY short-circuits via primary artist.
+        assertEquals(
+            "verified_human_cached",
+            engine.evaluate(TrackInput(artist = "Artist 2021 feat. Modern Band"), PolicyConfig()).matchedRule
+        )
+        assertEquals(
+            "verified_human_cached",
+            engine.evaluate(
+                TrackInput(artist = "Artist 2021 feat. Pure Bot"),
+                PolicyConfig(collabPolicy = CollabPolicy.PRIMARY_ONLY)
+            ).matchedRule
+        )
+        assertEquals(0, mbCalls.get())
+
+        // protectKnownHumanHomonyms=false skips without calling MusicBrainz.
+        assertEquals(
+            "community_blocklist_artist",
+            engine.evaluate(TrackInput(artist = "Classic Homonym"), PolicyConfig(protectKnownHumanHomonyms = false)).matchedRule
+        )
+        assertEquals(0, mbCalls.get())
+
+        // Transient MB null during homonym check skips WITHOUT caching in CACHE_NS_HOMONYM; retry succeeds.
+        val homonymFail = engine.evaluate(TrackInput(artist = "Classic Homonym"), PolicyConfig())
+        assertEquals("SKIP", homonymFail.verdict)
+        assertEquals("community_blocklist_artist", homonymFail.matchedRule)
+        assertEquals(1, mbCalls.get())
+        assertNull(cacheStore.get(VerdictEngine.CACHE_NS_HOMONYM, "2023|classic homonym", System.currentTimeMillis(), 86_400_000L))
+
+        // First-play collab homonym regression: "Classic Homonym" (verified 1998) + "Pure Bot" (unverified)
+        // must SKIP on the very first play while still persisting "Classic Homonym" in verified_humans.
+        flakyReturnsNull = false
+        val firstPlayCollab = engine.evaluate(TrackInput(artist = "Classic Homonym feat. Pure Bot"), PolicyConfig())
+        assertEquals("SKIP", firstPlayCollab.verdict)
+        assertEquals("community_blocklist_artist", firstPlayCollab.matchedRule)
+        assertNotNull(verifiedStore.get("classic homonym"))
+        assertEquals(3, mbCalls.get())
+    }
+
+    @Test
+    fun remoteNonVerifiedAndPreviewErrorAndConservativeDoNotPolluteCaches() = runTest {
+        var nextRemote: VerdictResult? = null
+        val remote = object : RemoteVerdictSource {
+            override suspend fun check(serverUrl: String, apiToken: String, input: TrackInput): VerdictResult? = nextRemote
+        }
+        val mbCalls = AtomicInteger(0)
+        var returnNullForPreview = true
+        val mb = object : MusicBrainzLookup {
+            override suspend fun lookupArtist(artist: String): HumanEvidence? {
+                mbCalls.incrementAndGet()
+                return if (returnNullForPreview) null else HumanEvidence(found = true, mbid = "mb-prev", earliestYear = 2001)
+            }
+        }
+        val cacheStore = InMemoryVerdictCacheStore()
+        val verifiedStore = InMemoryVerifiedHumanStore()
+        val engine = VerdictEngine(
+            feedProvider = { FeedIndex() },
+            musicBrainz = mb,
+            remoteServer = remote,
+            cacheStore = cacheStore,
+            verifiedHumanStore = verifiedStore
+        )
+        val serverPolicy = PolicyConfig(serverUrl = "http://127.0.0.1:8080", skipAction = SkipAction.THUMBS_DOWN_AND_SKIP)
+
+        // Remote conservative ALLOW does NOT save to verified_humans.
+        nextRemote = VerdictResult("Maybe Band", "T1", "ALLOW", "none", "conservative_allow_unlisted", listOf("unlisted"), fromRemoteServer = true)
+        assertEquals("conservative_allow_unlisted", engine.evaluate(TrackInput(artist = "Maybe Band"), serverPolicy).matchedRule)
+        assertEquals(0, verifiedStore.count())
+
+        // Remote SKIP maps action to policy.skipAction.wireName and does NOT save to verified_humans.
+        nextRemote = VerdictResult("Bot Band", "T1", "SKIP", "skip_only", "community_blocklist_artist", listOf("blocked"), fromRemoteServer = true)
+        val skipRes = engine.evaluate(TrackInput(artist = "Bot Band"), serverPolicy)
+        assertEquals("SKIP", skipRes.verdict)
+        assertEquals("thumbs_down_and_skip", skipRes.action)
+        assertEquals(0, verifiedStore.count())
+
+        // Remote protected_human_homonym DOES save to verified_humans.
+        nextRemote = VerdictResult("Homonym Band", "T1", "ALLOW", "none", "protected_human_homonym", listOf("verified"), fromRemoteServer = true)
+        assertEquals("protected_human_homonym", engine.evaluate(TrackInput(artist = "Homonym Band"), serverPolicy).matchedRule)
+        assertNotNull(verifiedStore.get("homonym band"))
+
+        // CONSERVATIVE playback on unlisted artist does NOT write to CACHE_NS_VERDICT.
+        val cons = engine.evaluate(TrackInput(artist = "Play Artist"), PolicyConfig(mode = DetectionMode.CONSERVATIVE))
+        assertEquals("conservative_allow_unlisted", cons.matchedRule)
+        assertNull(cacheStore.get(VerdictEngine.CACHE_NS_VERDICT, "play artist", System.currentTimeMillis(), 86_400_000L))
+        assertEquals(0, mbCalls.get())
+
+        // SOURCE_PREVIEW with transient MB null returns conservative_allow_unlisted and does NOT cache the error.
+        val previewErr = engine.evaluate(
+            TrackInput(artist = "Flaky Preview", source = VerdictEngine.SOURCE_PREVIEW),
+            PolicyConfig(mode = DetectionMode.CONSERVATIVE)
+        )
+        assertEquals("ALLOW", previewErr.verdict)
+        assertEquals("conservative_allow_unlisted", previewErr.matchedRule)
+        assertEquals(1, mbCalls.get())
+        assertNull(cacheStore.get(VerdictEngine.CACHE_NS_VERDICT, "flaky preview", System.currentTimeMillis(), 86_400_000L))
+
+        returnNullForPreview = false
+        val previewOk = engine.evaluate(
+            TrackInput(artist = "Flaky Preview", source = VerdictEngine.SOURCE_PREVIEW),
+            PolicyConfig(mode = DetectionMode.CONSERVATIVE)
+        )
+        assertEquals("ALLOW", previewOk.verdict)
+        assertEquals("verified_human_footprint", previewOk.matchedRule)
+        assertEquals(2, mbCalls.get())
+    }
+
+    @Test
+    fun musicBrainzClientEdgePathsAndRetries() = runTest {
+        val server = MockWebServer()
+        server.start()
+        try {
+            val client = MusicBrainzClient(
+                baseUrl = server.url("/").toString(),
+                minGapMs = 0L,
+                maxRetryAttempts = 2,
+                retryBaseDelayMs = 10L
+            )
+
+            // Blank artist returns not found with 0 HTTP requests.
+            val blank = client.lookupArtist("   ")
+            assertNotNull(blank)
+            assertFalse(blank!!.found)
+            assertEquals(0, server.requestCount)
+
+            // Low score (< 95) and mismatched name return not found.
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"artists":[{"id":"mb-low","name":"Exact Match","score":90,"life-span":{"begin":"2000"}},{"id":"mb-diff","name":"Other Name","score":100,"life-span":{"begin":"2000"}}]}"""
+                )
+            )
+            val mismatch = client.lookupArtist("Exact Match")
+            assertNotNull(mismatch)
+            assertFalse(mismatch!!.found)
+            assertEquals(1, server.requestCount)
+
+            // Missing life-span.begin + release-group 2018-05-01 + untrusted url-rels -> earliestYear=2018, hasHumanLinks=false.
+            server.enqueue(MockResponse().setBody("""{"artists":[{"id":"mb-rg","name":"RG Band","score":100}]}"""))
+            server.enqueue(MockResponse().setBody("""{"release-groups":[{"first-release-date":"2018-05-01"}]}"""))
+            server.enqueue(
+                MockResponse().setBody(
+                    """{"relations":[{"url":{"resource":"https://open.spotify.com/artist/1"}},{"url":{"resource":"https://notbandcamp.com/x"}}]}"""
+                )
+            )
+            val rgEv = client.lookupArtist("RG Band")
+            assertNotNull(rgEv)
+            assertTrue(rgEv!!.found)
+            assertEquals(2018, rgEv.earliestYear)
+            assertFalse(rgEv.hasHumanLinks)
+            assertEquals(4, server.requestCount)
+
+            // 429 without Retry-After header retries using retryBaseDelayMs and succeeds.
+            server.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":"rate limited"}"""))
+            server.enqueue(
+                MockResponse().setResponseCode(200).setBody(
+                    """{"artists":[{"id":"mb-429","name":"Limit Band","score":100,"life-span":{"begin":"2011"}}]}"""
+                )
+            )
+            val retried429 = client.lookupArtist("Limit Band")
+            assertNotNull(retried429)
+            assertTrue(retried429!!.found)
+            assertEquals(2011, retried429.earliestYear)
+            assertEquals(6, server.requestCount)
+
+            // Exhausted 503 retries return null after maxRetryAttempts (2).
+            server.enqueue(MockResponse().setResponseCode(503).setBody("busy"))
+            server.enqueue(MockResponse().setResponseCode(503).setBody("busy"))
+            assertNull(client.lookupArtist("Still Busy"))
+            assertEquals(8, server.requestCount)
+
+            // Non-retryable 404 and 500 fail immediately without retrying.
+            server.enqueue(MockResponse().setResponseCode(404).setBody("not found"))
+            assertNull(client.lookupArtist("Missing Code"))
+            assertEquals(9, server.requestCount)
+
+            server.enqueue(MockResponse().setResponseCode(500).setBody("server err"))
+            assertNull(client.lookupArtist("Error Code"))
+            assertEquals(10, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun enricherGuardClausesOutageRecoveryQueueCapAndCatalogedAi() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val verifiedStore = InMemoryVerifiedHumanStore()
+            val cacheStore = InMemoryVerdictCacheStore()
+            verifiedStore.put(VerifiedHumanRecord("already human", "Already Human", earliestYear = 2000))
+
+            val calls = AtomicInteger(0)
+            val outageCalls = AtomicInteger(0)
+            val outageLatch = CountDownLatch(3)
+            val savedLatch = CountDownLatch(1)
+            val outageActive = AtomicBoolean(true)
+
+            val mb = object : MusicBrainzLookup {
+                override suspend fun lookupArtist(artist: String): HumanEvidence? {
+                    calls.incrementAndGet()
+                    return when (artist) {
+                        "Cataloged AI" -> HumanEvidence(found = true, mbid = "mb-ai", earliestYear = 2025, hasHumanLinks = false)
+                        "Outage Band" -> {
+                            outageCalls.incrementAndGet()
+                            if (outageActive.get()) {
+                                outageLatch.countDown()
+                                null
+                            } else {
+                                HumanEvidence(found = true, mbid = "mb-ok", earliestYear = 2012)
+                            }
+                        }
+                        else -> HumanEvidence(found = false)
+                    }
+                }
+            }
+            val enricher = MusicBrainzEnricher(
+                musicBrainz = mb,
+                verifiedHumanStore = verifiedStore,
+                verdictCacheStore = cacheStore,
+                scope = scope,
+                onVerifiedSaved = { savedLatch.countDown() },
+                retryDelaysMs = listOf(10L, 10L)
+            )
+
+            // Guard clauses: blank, disabled MB, BLOCKLIST_ONLY, and already verified make 0 calls.
+            enricher.enqueue("   ", PolicyConfig())
+            enricher.enqueue("Disabled Band", PolicyConfig(musicBrainzEnabled = false))
+            enricher.enqueue("Blocklist Only Band", PolicyConfig(mode = DetectionMode.BLOCKLIST_ONLY))
+            enricher.enqueue("Already Human", PolicyConfig())
+            Thread.sleep(50)
+            assertEquals(0, calls.get())
+
+            // Cataloged post-2023 AI band (no human links): NOT verified, cached in 24h verdictCacheStore.
+            enricher.enqueue("Cataloged AI", PolicyConfig())
+            val aiDeadline = System.currentTimeMillis() + 5_000L
+            while (System.currentTimeMillis() < aiDeadline &&
+                cacheStore.get(VerdictEngine.CACHE_NS_VERDICT, "cataloged ai", System.currentTimeMillis(), 86_400_000L) == null
+            ) {
+                Thread.sleep(15)
+            }
+            assertNull(verifiedStore.get("cataloged ai"))
+            assertNotNull(cacheStore.get(VerdictEngine.CACHE_NS_VERDICT, "cataloged ai", System.currentTimeMillis(), 86_400_000L))
+
+            // Prolonged outage: all 3 attempts fail -> NOT stored anywhere, inFlight released, retry recovers.
+            enricher.enqueue("Outage Band", PolicyConfig())
+            assertTrue("Timed out waiting for outage attempts", outageLatch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(50)
+            assertEquals(3, outageCalls.get())
+            assertNull(verifiedStore.get("outage band"))
+            assertNull(cacheStore.get(VerdictEngine.CACHE_NS_VERDICT, "outage band", System.currentTimeMillis(), 86_400_000L))
+
+            outageActive.set(false)
+            enricher.enqueue("Outage Band", PolicyConfig())
+            assertTrue("Timed out waiting for outage recovery", savedLatch.await(5, TimeUnit.SECONDS))
+            assertEquals(2012, verifiedStore.get("outage band")?.earliestYear)
+
+            // Queue cap (maxConcurrentQueue = 1): drops 2nd artist while full, succeeds after slot clears.
+            val capVerified = InMemoryVerifiedHumanStore()
+            val capCache = InMemoryVerdictCacheStore()
+            val q1Started = CountDownLatch(1)
+            val q1Release = CountDownLatch(1)
+            val q1Saved = CountDownLatch(1)
+            val q2Saved = CountDownLatch(1)
+            val capCalls = AtomicInteger(0)
+            val capMb = object : MusicBrainzLookup {
+                override suspend fun lookupArtist(artist: String): HumanEvidence? {
+                    capCalls.incrementAndGet()
+                    if (artist == "Queue One") {
+                        q1Started.countDown()
+                        q1Release.await(5, TimeUnit.SECONDS)
+                        return HumanEvidence(found = true, mbid = "mb-q1", earliestYear = 2004)
+                    }
+                    return HumanEvidence(found = true, mbid = "mb-q2", earliestYear = 2009)
+                }
+            }
+            val capEnricher = MusicBrainzEnricher(
+                musicBrainz = capMb,
+                verifiedHumanStore = capVerified,
+                verdictCacheStore = capCache,
+                scope = scope,
+                onVerifiedSaved = {
+                    if (capVerified.get("queue one") != null) q1Saved.countDown()
+                    if (capVerified.get("queue two") != null) q2Saved.countDown()
+                },
+                retryDelaysMs = listOf(10L),
+                maxConcurrentQueue = 1
+            )
+            capEnricher.enqueue("Queue One", PolicyConfig())
+            assertTrue("Timed out waiting for Queue One start", q1Started.await(5, TimeUnit.SECONDS))
+            capEnricher.enqueue("Queue Two", PolicyConfig())
+            Thread.sleep(40)
+            assertEquals(1, capCalls.get())
+            assertNull(capVerified.get("queue two"))
+
+            q1Release.countDown()
+            assertTrue("Timed out waiting for Queue One save", q1Saved.await(5, TimeUnit.SECONDS))
+            Thread.sleep(40)
+            capEnricher.enqueue("Queue Two", PolicyConfig())
+            assertTrue("Timed out waiting for Queue Two save", q2Saved.await(5, TimeUnit.SECONDS))
+            assertEquals(2009, capVerified.get("queue two")?.earliestYear)
+        } finally {
+            scope.cancel()
         }
     }
 }

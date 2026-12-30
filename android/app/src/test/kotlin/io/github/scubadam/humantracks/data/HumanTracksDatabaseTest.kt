@@ -1,12 +1,14 @@
 package io.github.scubadam.humantracks.data
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import androidx.test.core.app.ApplicationProvider
 import io.github.scubadam.humantracks.engine.FeedEntry
 import io.github.scubadam.humantracks.engine.FeedKind
 import io.github.scubadam.humantracks.engine.HistoryEntry
 import io.github.scubadam.humantracks.engine.PolicyConfig
 import io.github.scubadam.humantracks.engine.VerdictResult
+import io.github.scubadam.humantracks.engine.VerifiedHumanRecord
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -441,6 +443,124 @@ class HumanTracksDatabaseTest {
             legacyFlatFile.delete()
             feedsFile.delete()
             historyFile.delete()
+        }
+    }
+
+    @Test
+    fun verifiedHumansTablePersistsAcrossReopenAndUpgradesFromV1() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "test_db_verified_humans.db"
+        val upgradeDbName = "test_db_upgrade_v1.db"
+        ctx.deleteDatabase(dbName)
+        ctx.deleteDatabase(upgradeDbName)
+        var db = HumanTracksDatabase(ctx, dbName)
+        try {
+            val store = db.asVerifiedHumanStore()
+            assertEquals(0, store.count())
+
+            // Pre-2023 verified human
+            store.put(
+                VerifiedHumanRecord(
+                    artistKey = "pre ai band",
+                    artistName = "Pre AI Band",
+                    mbid = "mb-pre",
+                    earliestYear = 2005,
+                    hasHumanLinks = false,
+                    source = "musicbrainz",
+                    reason = "verified MusicBrainz artist since 2005",
+                    verifiedAtMs = 1000L
+                )
+            )
+            // Post-2023 trusted-profile verified human
+            store.put(
+                VerifiedHumanRecord(
+                    artistKey = "new indie duo",
+                    artistName = "New Indie Duo",
+                    mbid = "mb-new",
+                    earliestYear = 2025,
+                    hasHumanLinks = true,
+                    source = "musicbrainz",
+                    reason = "verified MusicBrainz artist with trusted human music profile",
+                    verifiedAtMs = 2000L
+                )
+            )
+            assertEquals(2, store.count())
+
+            // Overwrite via INSERT OR REPLACE
+            store.put(
+                VerifiedHumanRecord(
+                    artistKey = "new indie duo",
+                    artistName = "New Indie Duo",
+                    mbid = "mb-new-2",
+                    earliestYear = 2024,
+                    hasHumanLinks = true,
+                    source = "musicbrainz",
+                    reason = "updated trusted human profile",
+                    verifiedAtMs = 3000L
+                )
+            )
+            assertEquals(2, store.count())
+
+            // Blank artistKey safety: put is ignored and get returns null.
+            store.put(VerifiedHumanRecord("", "Blank"))
+            assertEquals(2, store.count())
+            assertNull(store.get(""))
+
+            db.close()
+            db = HumanTracksDatabase(ctx, dbName)
+            val reopened = db.asVerifiedHumanStore()
+            assertEquals(2, reopened.count())
+            assertEquals(2005, reopened.get("pre ai band")?.earliestYear)
+            assertEquals("mb-new-2", reopened.get("new indie duo")?.mbid)
+            assertEquals(true, reopened.get("new indie duo")?.hasHumanLinks)
+            assertEquals("updated trusted human profile", reopened.get("new indie duo")?.reason)
+
+            reopened.clear()
+            assertEquals(0, reopened.count())
+            assertNull(reopened.get("pre ai band"))
+
+            // Simulate an existing v1 database without verified_humans table and upgrade to v2.
+            val v1File = ctx.getDatabasePath(upgradeDbName)
+            v1File.parentFile?.mkdirs()
+            val rawV1 = SQLiteDatabase.openOrCreateDatabase(v1File, null)
+            try {
+                rawV1.execSQL(
+                    "CREATE TABLE feed_sources (feed_id TEXT PRIMARY KEY, kind TEXT NOT NULL, artist_count INTEGER NOT NULL, channel_count INTEGER NOT NULL, last_sync_ms INTEGER NOT NULL)"
+                )
+                rawV1.execSQL(
+                    "CREATE TABLE feed_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, feed_id TEXT NOT NULL, kind TEXT NOT NULL, artist_key TEXT NOT NULL, channel_key TEXT NOT NULL, handle_key TEXT NOT NULL, name TEXT NOT NULL, channel_id TEXT NOT NULL, handle TEXT NOT NULL, score INTEGER NOT NULL)"
+                )
+                rawV1.execSQL(
+                    "CREATE TABLE verdict_cache (namespace TEXT NOT NULL, cache_key TEXT NOT NULL, verdict_json TEXT NOT NULL, cached_at_ms INTEGER NOT NULL, PRIMARY KEY (namespace, cache_key))"
+                )
+                rawV1.execSQL(
+                    "CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_ms INTEGER NOT NULL, package_name TEXT NOT NULL, artist TEXT NOT NULL, title TEXT NOT NULL, verdict TEXT NOT NULL, matched_rule TEXT NOT NULL, skipped INTEGER NOT NULL)"
+                )
+                rawV1.execSQL(
+                    "INSERT INTO history (timestamp_ms, package_name, artist, title, verdict, matched_rule, skipped) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    arrayOf<Any>(1000L, "pkg", "Legacy Band", "Song", "ALLOW", "r", 0)
+                )
+                rawV1.version = 1
+            } finally {
+                rawV1.close()
+            }
+
+            val upgraded = HumanTracksDatabase(ctx, upgradeDbName)
+            try {
+                assertEquals(2, upgraded.readableDatabase.version)
+                assertEquals(listOf("Legacy Band"), upgraded.loadHistory(10).map { it.artist })
+                assertEquals(0, upgraded.asVerifiedHumanStore().count())
+                upgraded.asVerifiedHumanStore().put(
+                    VerifiedHumanRecord("legacy band", "Legacy Band", earliestYear = 2001, verifiedAtMs = 4000L)
+                )
+                assertEquals(1, upgraded.asVerifiedHumanStore().count())
+            } finally {
+                upgraded.close()
+            }
+        } finally {
+            db.close()
+            ctx.deleteDatabase(dbName)
+            ctx.deleteDatabase(upgradeDbName)
         }
     }
 

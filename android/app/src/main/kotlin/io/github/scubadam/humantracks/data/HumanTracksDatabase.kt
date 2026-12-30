@@ -11,6 +11,8 @@ import io.github.scubadam.humantracks.engine.FeedLookup
 import io.github.scubadam.humantracks.engine.HistoryEntry
 import io.github.scubadam.humantracks.engine.VerdictCacheStore
 import io.github.scubadam.humantracks.engine.VerdictResult
+import io.github.scubadam.humantracks.engine.VerifiedHumanRecord
+import io.github.scubadam.humantracks.engine.VerifiedHumanStore
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
@@ -127,6 +129,20 @@ class HumanTracksDatabase(
                 verdict TEXT NOT NULL,
                 matched_rule TEXT NOT NULL,
                 skipped INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS verified_humans (
+                artist_key TEXT PRIMARY KEY,
+                artist_name TEXT NOT NULL,
+                mbid TEXT NOT NULL,
+                earliest_year INTEGER NOT NULL,
+                has_human_links INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                verified_at_ms INTEGER NOT NULL
             )
             """.trimIndent()
         )
@@ -381,6 +397,65 @@ class HumanTracksDatabase(
         }
     }
 
+    fun asVerifiedHumanStore(): VerifiedHumanStore {
+        return object : VerifiedHumanStore {
+            override fun get(artistKey: String): VerifiedHumanRecord? {
+                if (artistKey.isEmpty()) return null
+                readableDatabase.rawQuery(
+                    """
+                    SELECT artist_key, artist_name, mbid, earliest_year, has_human_links, source, reason, verified_at_ms
+                    FROM verified_humans
+                    WHERE artist_key = ?
+                    """.trimIndent(),
+                    arrayOf(artistKey)
+                ).use { cur ->
+                    if (!cur.moveToFirst()) return null
+                    return VerifiedHumanRecord(
+                        artistKey = cur.getString(0),
+                        artistName = cur.getString(1),
+                        mbid = cur.getString(2),
+                        earliestYear = cur.getInt(3),
+                        hasHumanLinks = cur.getInt(4) != 0,
+                        source = cur.getString(5),
+                        reason = cur.getString(6),
+                        verifiedAtMs = cur.getLong(7)
+                    )
+                }
+            }
+
+            override fun put(record: VerifiedHumanRecord) {
+                if (record.artistKey.isEmpty()) return
+                writableDatabase.execSQL(
+                    """
+                    INSERT OR REPLACE INTO verified_humans
+                        (artist_key, artist_name, mbid, earliest_year, has_human_links, source, reason, verified_at_ms)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """.trimIndent(),
+                    arrayOf<Any>(
+                        record.artistKey,
+                        record.artistName,
+                        record.mbid,
+                        record.earliestYear,
+                        if (record.hasHumanLinks) 1 else 0,
+                        record.source,
+                        record.reason,
+                        record.verifiedAtMs
+                    )
+                )
+            }
+
+            override fun count(): Int {
+                return readableDatabase.rawQuery("SELECT COUNT(*) FROM verified_humans", null).use { cur ->
+                    if (cur.moveToFirst()) cur.getInt(0) else 0
+                }
+            }
+
+            override fun clear() {
+                writableDatabase.execSQL("DELETE FROM verified_humans")
+            }
+        }
+    }
+
     fun appendHistory(entry: HistoryEntry, maxEntries: Int) {
         if (maxEntries <= 0) return
         val db = writableDatabase
@@ -445,7 +520,7 @@ class HumanTracksDatabase(
     companion object {
         private const val TAG = "HumanTracksDB"
         const val DEFAULT_DB_NAME = "human_tracks.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
 
         internal const val LOOKUP_ARTIST_SQL = """
             SELECT feed_id, name, channel_id, handle, score

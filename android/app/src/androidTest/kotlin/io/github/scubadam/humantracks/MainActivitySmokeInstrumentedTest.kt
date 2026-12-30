@@ -48,6 +48,7 @@ class MainActivitySmokeInstrumentedTest {
         composeRule.onNodeWithText("Lists & Feeds").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Human Artist Verification & Verified Lists").assertExists()
+        composeRule.onNodeWithText("Clear Verified Cache").assertExists()
 
         composeRule.onNodeWithText("Policy & Server").performClick()
         composeRule.waitForIdle()
