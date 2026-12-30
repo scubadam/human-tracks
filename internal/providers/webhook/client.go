@@ -54,7 +54,7 @@ func (c *Client) Check(ctx context.Context, reqBody Request) (Response, error) {
 		return Response{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "HumanTracks/0.4.0")
+	req.Header.Set("User-Agent", "HumanTracks/0.4.1")
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return Response{}, err
