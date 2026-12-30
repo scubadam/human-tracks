@@ -23,6 +23,23 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v7
 
+      - name: Resolve release metadata
+        id: release_meta
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          TAG="${RAW_TAG}"
+          VER="${TAG#v}"
+          if [[ "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+            echo "make_latest=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+            echo "make_latest=true" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 
@@ -41,11 +58,13 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=${{ steps.release_meta.outputs.prerelease != 'true' }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event_name == 'workflow_dispatch' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.release_meta.outputs.prerelease != 'true' }}
+            type=raw,value=latest,enable=${{ steps.release_meta.outputs.prerelease != 'true' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch') }}
+            type=raw,value=${{ steps.release_meta.outputs.version }},enable=${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Build & Push Container Image
         uses: docker/build-push-action@v7
@@ -66,9 +85,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_ACTOR: ${{ github.actor }}
           REPO_OWNER: ${{ github.repository_owner }}
+          CHART_VER: ${{ steps.release_meta.outputs.version }}
         run: |
-          CHART_VER=$(grep '^version:' charts/human-tracks/Chart.yaml | awk '{print $2}')
-          helm package charts/human-tracks
+          helm package charts/human-tracks --version "${CHART_VER}" --app-version "${CHART_VER}"
           echo "${GH_TOKEN}" | helm registry login ghcr.io --username "${GH_ACTOR}" --password-stdin
           helm push "human-tracks-${CHART_VER}.tgz" "oci://ghcr.io/${REPO_OWNER}/charts"
 
@@ -78,6 +97,23 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v7
+
+      - name: Resolve release metadata
+        id: release_meta
+        env:
+          RAW_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          TAG="${RAW_TAG}"
+          VER="${TAG#v}"
+          if [[ "${TAG}" == *-* ]]; then
+            echo "prerelease=true" >> "${GITHUB_OUTPUT}"
+            echo "make_latest=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "prerelease=false" >> "${GITHUB_OUTPUT}"
+            echo "make_latest=true" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "version=${VER}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -142,5 +178,7 @@ jobs:
       - name: Publish GitHub Release Assets
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.release_meta.outputs.make_latest }}
           files: dist/*
