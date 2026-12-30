@@ -1,7 +1,6 @@
 package io.github.scubadam.humantracks
 
 import android.content.Context
-import android.util.Log
 import io.github.scubadam.humantracks.data.HumanTracksDatabase
 import io.github.scubadam.humantracks.data.PreferencesStore
 import io.github.scubadam.humantracks.engine.ArtistNormalizer
@@ -18,14 +17,10 @@ import io.github.scubadam.humantracks.engine.TrackInput
 import io.github.scubadam.humantracks.engine.VerdictEngine
 import io.github.scubadam.humantracks.engine.VerdictResult
 import io.github.scubadam.humantracks.service.FeedSyncScheduler
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -34,7 +29,6 @@ import java.util.concurrent.TimeUnit
 
 class AppContainer private constructor(context: Context) {
     private val appContext = context.applicationContext
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val store = PreferencesStore(appContext)
     val db = HumanTracksDatabase(appContext)
 
@@ -73,21 +67,9 @@ class AppContainer private constructor(context: Context) {
     val nowPlaying: StateFlow<String> = _nowPlaying.asStateFlow()
 
     init {
-        if (!store.isMigratedToSqlite() && store.hasLegacyFiles()) {
-            rebuildFeedState(_policy.value, store.lastFeedsSyncMs(), "Migrating local cache to SQLite...")
-            appScope.launch {
-                runCatching { store.migrateLegacyFilesIfPresent(db, _policy.value) }
-                    .onFailure { Log.w("AppContainer", "Legacy JSON to SQLite migration failed", it) }
-                _history.value = runCatching { db.loadHistory(_policy.value.maxHistoryEntries) }.getOrDefault(emptyList())
-                rebuildFeedState(_policy.value, store.lastFeedsSyncMs(), "")
-            }
-        } else {
-            if (!store.isMigratedToSqlite()) {
-                store.markMigratedToSqlite()
-            }
-            _history.value = runCatching { db.loadHistory(_policy.value.maxHistoryEntries) }.getOrDefault(emptyList())
-            rebuildFeedState(_policy.value, store.lastFeedsSyncMs(), "")
-        }
+        store.migrateLegacyFilesIfPresent(db, _policy.value)
+        _history.value = db.loadHistory(_policy.value.maxHistoryEntries)
+        rebuildFeedState(_policy.value, store.lastFeedsSyncMs(), "")
         FeedSyncScheduler.syncSchedule(appContext, _policy.value)
     }
 
@@ -425,7 +407,6 @@ class AppContainer private constructor(context: Context) {
 
         internal fun resetForTest() {
             synchronized(this) {
-                instance?.appScope?.cancel()
                 instance?.db?.close()
                 instance = null
             }

@@ -37,9 +37,6 @@ class PreferencesStore(context: Context) {
 
     fun isMigratedToSqlite(): Boolean = prefs.getBoolean(KEY_MIGRATED_SQLITE_V1, false)
 
-    fun hasLegacyFiles(): Boolean =
-        feedsFile.baseFile.exists() || legacyFeedsFile.exists() || historyFile.baseFile.exists()
-
     fun markMigratedToSqlite() {
         prefs.edit().putBoolean(KEY_MIGRATED_SQLITE_V1, true).apply()
     }
