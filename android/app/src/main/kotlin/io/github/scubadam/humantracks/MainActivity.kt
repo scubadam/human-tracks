@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.format.DateUtils
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -274,7 +275,7 @@ private fun DashboardScreen(
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
-                        "Cached: ${feedStats.artists} AI artists · ${feedStats.channels} channels" +
+                        "Local DB: ${feedStats.artists} AI artists · ${feedStats.channels} channels" +
                             if (feedStats.allowArtists > 0) " · ${feedStats.allowArtists} verified human" else "",
                         style = MaterialTheme.typography.bodySmall
                     )
@@ -464,10 +465,45 @@ private fun ListsAndFeedsScreen(
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Community AI Blocklists", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    val lastSyncText = if (feedStats.lastSyncedMs > 0L) {
+                        "Last synced ${DateUtils.getRelativeTimeSpanString(feedStats.lastSyncedMs)}"
+                    } else {
+                        "Never synced yet"
+                    }
                     Text(
-                        "${feedStats.artists} active artists · ${feedStats.channels} active channels cached locally",
+                        "${feedStats.artists} active artists · ${feedStats.channels} active channels stored in local SQLite DB",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    Text(lastSyncText, style = MaterialTheme.typography.labelSmall)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Auto-sync every 24 hours", fontWeight = FontWeight.Medium)
+                            Text("Refreshes enabled lists in the background via Android JobScheduler.", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = policy.autoSyncEnabled,
+                            onCheckedChange = { container.updatePolicy(policy.copy(autoSyncEnabled = it)) }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text("Wi-Fi / unmetered networks only", fontWeight = FontWeight.Medium)
+                            Text("Avoids mobile data usage during background syncs.", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = policy.autoSyncWifiOnly,
+                            enabled = policy.autoSyncEnabled,
+                            onCheckedChange = { container.updatePolicy(policy.copy(autoSyncWifiOnly = it)) }
+                        )
+                    }
                     Button(onClick = {
                         syncMsg = "Syncing..."
                         scope.launch { syncMsg = container.syncFeeds() }

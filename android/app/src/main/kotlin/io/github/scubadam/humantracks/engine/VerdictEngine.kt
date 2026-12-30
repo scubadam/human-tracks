@@ -2,34 +2,65 @@ package io.github.scubadam.humantracks.engine
 
 import com.google.re2j.Pattern
 
+interface VerdictCacheStore {
+    fun get(namespace: String, key: String, nowMs: Long, ttlMs: Long): VerdictResult?
+    fun put(namespace: String, key: String, result: VerdictResult, nowMs: Long, ttlMs: Long)
+    fun clear()
+}
+
+class InMemoryVerdictCacheStore(
+    private val maxEntries: Int = 512
+) : VerdictCacheStore {
+    private data class CacheEntry(val result: VerdictResult, val cachedAtMs: Long)
+
+    private val entries = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean {
+            return size > maxEntries
+        }
+    }
+
+    private fun compoundKey(namespace: String, key: String): String = "$namespace|$key"
+
+    @Synchronized
+    override fun get(namespace: String, key: String, nowMs: Long, ttlMs: Long): VerdictResult? {
+        if (key.isEmpty()) return null
+        val ck = compoundKey(namespace, key)
+        val entry = entries[ck] ?: return null
+        if (nowMs - entry.cachedAtMs > ttlMs) {
+            entries.remove(ck)
+            return null
+        }
+        return entry.result
+    }
+
+    @Synchronized
+    override fun put(namespace: String, key: String, result: VerdictResult, nowMs: Long, ttlMs: Long) {
+        if (key.isEmpty()) return
+        entries[compoundKey(namespace, key)] = CacheEntry(result, nowMs)
+    }
+
+    @Synchronized
+    override fun clear() {
+        entries.clear()
+    }
+}
+
 class VerdictEngine(
-    private val feedProvider: () -> FeedIndex,
+    private val feedProvider: () -> FeedLookup,
     private val musicBrainz: MusicBrainzLookup? = null,
     private val remoteServer: RemoteVerdictSource? = null,
     val guard: SkipGuard = SkipGuard(),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val cacheTtlMs: Long = 24L * 60L * 60L * 1000L,
     private val maxCacheEntries: Int = 512,
-    private val allowFeedProvider: () -> FeedIndex = { FeedIndex() }
+    private val allowFeedProvider: () -> FeedLookup = { FeedIndex() },
+    private val cacheStore: VerdictCacheStore = InMemoryVerdictCacheStore(maxCacheEntries)
 ) {
-    private data class CacheEntry(val result: VerdictResult, val cachedAtMs: Long)
-
-    private val cache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean {
-            return size > maxCacheEntries
-        }
-    }
-    private val homonymCache = object : LinkedHashMap<String, CacheEntry>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CacheEntry>?): Boolean {
-            return size > maxCacheEntries
-        }
-    }
     private val compiledPatterns = LinkedHashMap<String, Pattern>()
 
     @Synchronized
     fun invalidateCache() {
-        cache.clear()
-        homonymCache.clear()
+        cacheStore.clear()
     }
 
     suspend fun evaluate(input: TrackInput, policy: PolicyConfig): VerdictResult {
@@ -132,7 +163,7 @@ class VerdictEngine(
             val hit = index.lookupArtist(candidate, policy.minFeedScore) ?: continue
             if (policy.protectKnownHumanHomonyms && policy.musicBrainzEnabled && policy.mode != DetectionMode.BLOCKLIST_ONLY && musicBrainz != null) {
                 val hKey = "${policy.humanCutoffYear}|${ArtistNormalizer.artistKey(candidate)}"
-                getCached(homonymCache, hKey)?.let { cached ->
+                cacheStore.get(CACHE_NS_HOMONYM, hKey, nowMs(), cacheTtlMs)?.let { cached ->
                     return cached.copy(artist = split.primary, title = split.inferredTitle, cached = true)
                 }
                 val ev = musicBrainz.lookupArtist(candidate)
@@ -161,7 +192,7 @@ class VerdictEngine(
                             listOf("artist '$candidate' listed in ${hit.feed} (score ${hit.score})")
                         )
                     }
-                    putCached(homonymCache, hKey, res)
+                    cacheStore.put(CACHE_NS_HOMONYM, hKey, res, nowMs(), cacheTtlMs)
                     return res
                 }
             }
@@ -175,9 +206,9 @@ class VerdictEngine(
             )
         }
 
-        // 6. On-device TTL/LRU cache lookup.
+        // 6. Persistent/on-device TTL cache lookup.
         val cacheKey = chanKey.ifEmpty { ArtistNormalizer.artistKey(split.primary) }
-        getCached(cache, cacheKey)?.let { return it.copy(cached = true) }
+        cacheStore.get(CACHE_NS_VERDICT, cacheKey, nowMs(), cacheTtlMs)?.let { return it.copy(cached = true) }
 
         // 7. Live MusicBrainz verification (never cache transient errors).
         var providerErrored = false
@@ -235,7 +266,7 @@ class VerdictEngine(
         }
 
         if (!providerErrored && cacheKey.isNotEmpty()) {
-            putCached(cache, cacheKey, result)
+            cacheStore.put(CACHE_NS_VERDICT, cacheKey, result, nowMs(), cacheTtlMs)
         }
         return result
     }
@@ -252,21 +283,9 @@ class VerdictEngine(
         }
     }
 
-    @Synchronized
-    private fun getCached(map: LinkedHashMap<String, CacheEntry>, key: String): VerdictResult? {
-        if (key.isEmpty()) return null
-        val entry = map[key] ?: return null
-        if (nowMs() - entry.cachedAtMs > cacheTtlMs) {
-            map.remove(key)
-            return null
-        }
-        return entry.result
-    }
-
-    @Synchronized
-    private fun putCached(map: LinkedHashMap<String, CacheEntry>, key: String, result: VerdictResult) {
-        if (key.isEmpty()) return
-        map[key] = CacheEntry(result, nowMs())
+    companion object {
+        internal const val CACHE_NS_VERDICT = "verdict"
+        internal const val CACHE_NS_HOMONYM = "homonym"
     }
 
     private fun matchUserList(

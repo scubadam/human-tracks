@@ -1,0 +1,475 @@
+package io.github.scubadam.humantracks.data
+
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import android.util.Log
+import io.github.scubadam.humantracks.engine.ArtistNormalizer
+import io.github.scubadam.humantracks.engine.FeedEntry
+import io.github.scubadam.humantracks.engine.FeedKind
+import io.github.scubadam.humantracks.engine.FeedLookup
+import io.github.scubadam.humantracks.engine.HistoryEntry
+import io.github.scubadam.humantracks.engine.VerdictCacheStore
+import io.github.scubadam.humantracks.engine.VerdictResult
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+class HumanTracksDatabase(
+    context: Context,
+    dbName: String = DEFAULT_DB_NAME
+) : SQLiteOpenHelper(context, dbName, null, DB_VERSION) {
+
+    data class SourceMeta(
+        val feedId: String,
+        val kind: FeedKind,
+        val artistCount: Int,
+        val channelCount: Int,
+        val lastSyncMs: Long
+    )
+
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.enableWriteAheadLogging()
+        runCatching {
+            db.rawQuery("PRAGMA synchronous = NORMAL", null).use { it.moveToFirst() }
+        }.onFailure {
+            Log.w(TAG, "Unable to set PRAGMA synchronous=NORMAL", it)
+        }
+        runCatching {
+            db.rawQuery("PRAGMA cache_size = -2000", null).use { it.moveToFirst() }
+        }.onFailure {
+            Log.w(TAG, "Unable to set PRAGMA cache_size", it)
+        }
+    }
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS feed_sources (
+                feed_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                artist_count INTEGER NOT NULL,
+                channel_count INTEGER NOT NULL,
+                last_sync_ms INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS feed_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                feed_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                artist_key TEXT NOT NULL,
+                channel_key TEXT NOT NULL,
+                handle_key TEXT NOT NULL,
+                name TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                handle TEXT NOT NULL,
+                score INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_feed_entries_feed ON feed_entries(feed_id)")
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_feed_entries_artist
+            ON feed_entries(kind, artist_key, score DESC, id DESC)
+            WHERE artist_key != ''
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_feed_entries_channel
+            ON feed_entries(kind, channel_key, score DESC, id DESC)
+            WHERE channel_key != ''
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_feed_entries_handle
+            ON feed_entries(kind, handle_key, score DESC, id DESC)
+            WHERE handle_key != ''
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS verdict_cache (
+                namespace TEXT NOT NULL,
+                cache_key TEXT NOT NULL,
+                verdict_json TEXT NOT NULL,
+                cached_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (namespace, cache_key)
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_verdict_cache_ts ON verdict_cache(cached_at_ms)")
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_ms INTEGER NOT NULL,
+                package_name TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                title TEXT NOT NULL,
+                verdict TEXT NOT NULL,
+                matched_rule TEXT NOT NULL,
+                skipped INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        onCreate(db)
+    }
+
+    fun replaceFeed(feedId: String, kind: FeedKind, entries: List<FeedEntry>, syncedAtMs: Long) {
+        val db = writableDatabase
+        val artists = HashSet<String>()
+        val channels = HashSet<String>()
+
+        db.beginTransactionNonExclusive()
+        try {
+            db.execSQL("DELETE FROM feed_entries WHERE feed_id = ?", arrayOf(feedId))
+            val stmt = db.compileStatement(
+                """
+                INSERT INTO feed_entries
+                    (feed_id, kind, artist_key, channel_key, handle_key, name, channel_id, handle, score)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """.trimIndent()
+            )
+            try {
+                for (e in entries) {
+                    val ak = ArtistNormalizer.artistKey(e.name)
+                    val ck = ArtistNormalizer.channelKey(e.channelId)
+                    val hk = ArtistNormalizer.channelKey(e.handle)
+                    if (ak.isEmpty() && ck.isEmpty() && hk.isEmpty()) continue
+                    if (ak.isNotEmpty()) artists.add(ak)
+                    if (ck.isNotEmpty()) channels.add(ck)
+                    if (hk.isNotEmpty()) channels.add(hk)
+
+                    stmt.clearBindings()
+                    stmt.bindString(1, feedId)
+                    stmt.bindString(2, kind.name)
+                    stmt.bindString(3, ak)
+                    stmt.bindString(4, ck)
+                    stmt.bindString(5, hk)
+                    stmt.bindString(6, e.name)
+                    stmt.bindString(7, e.channelId)
+                    stmt.bindString(8, e.handle)
+                    stmt.bindLong(9, e.score.toLong())
+                    stmt.executeInsert()
+                }
+            } finally {
+                stmt.close()
+            }
+
+            db.execSQL(
+                """
+                INSERT INTO feed_sources (feed_id, kind, artist_count, channel_count, last_sync_ms)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(feed_id) DO UPDATE SET
+                    kind = excluded.kind,
+                    artist_count = excluded.artist_count,
+                    channel_count = excluded.channel_count,
+                    last_sync_ms = excluded.last_sync_ms
+                """.trimIndent(),
+                arrayOf<Any>(feedId, kind.name, artists.size, channels.size, syncedAtMs)
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun deleteFeed(feedId: String) {
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            db.execSQL("DELETE FROM feed_entries WHERE feed_id = ?", arrayOf(feedId))
+            db.execSQL("DELETE FROM feed_sources WHERE feed_id = ?", arrayOf(feedId))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun clearAllFeeds() {
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            db.execSQL("DELETE FROM feed_entries")
+            db.execSQL("DELETE FROM feed_sources")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun loadFeedSourceMeta(): Map<String, SourceMeta> {
+        val db = readableDatabase
+        val out = LinkedHashMap<String, SourceMeta>()
+        db.rawQuery(
+            "SELECT feed_id, kind, artist_count, channel_count, last_sync_ms FROM feed_sources",
+            null
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                val id = cur.getString(0)
+                val kind = runCatching { FeedKind.valueOf(cur.getString(1)) }.getOrDefault(FeedKind.AI_BLOCKLIST)
+                out[id] = SourceMeta(
+                    feedId = id,
+                    kind = kind,
+                    artistCount = cur.getInt(2),
+                    channelCount = cur.getInt(3),
+                    lastSyncMs = cur.getLong(4)
+                )
+            }
+        }
+        return out
+    }
+
+    fun lookupArtist(
+        kind: FeedKind,
+        artist: String,
+        minScore: Int,
+        disabledFeeds: Set<String>
+    ): FeedEntry? {
+        val key = ArtistNormalizer.artistKey(artist)
+        if (key.isEmpty()) return null
+        val db = readableDatabase
+        db.rawQuery(
+            LOOKUP_ARTIST_SQL,
+            arrayOf(kind.name, key, minScore.toString())
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                val feedId = cur.getString(0)
+                if (feedId in disabledFeeds) continue
+                return FeedEntry(
+                    feed = feedId,
+                    name = cur.getString(1),
+                    channelId = cur.getString(2),
+                    handle = cur.getString(3),
+                    score = cur.getInt(4)
+                )
+            }
+        }
+        return null
+    }
+
+    fun lookupChannel(
+        kind: FeedKind,
+        channelIdOrHandle: String,
+        minScore: Int,
+        disabledFeeds: Set<String>
+    ): FeedEntry? {
+        val key = ArtistNormalizer.channelKey(channelIdOrHandle)
+        if (key.isEmpty()) return null
+        val db = readableDatabase
+        val scoreArg = minScore.toString()
+        db.rawQuery(
+            LOOKUP_CHANNEL_SQL,
+            arrayOf(kind.name, key, scoreArg, kind.name, key, scoreArg)
+        ).use { cur ->
+            while (cur.moveToNext()) {
+                val feedId = cur.getString(0)
+                if (feedId in disabledFeeds) continue
+                return FeedEntry(
+                    feed = feedId,
+                    name = cur.getString(1),
+                    channelId = cur.getString(2),
+                    handle = cur.getString(3),
+                    score = cur.getInt(4)
+                )
+            }
+        }
+        return null
+    }
+
+    fun activeTotals(kind: FeedKind, disabledFeeds: Set<String>): Pair<Int, Int> {
+        val db = readableDatabase
+        val notInClause = if (disabledFeeds.isNotEmpty()) {
+            " AND feed_id NOT IN (${disabledFeeds.joinToString(",") { "?" }})"
+        } else {
+            ""
+        }
+        val baseArgs = buildList {
+            add(kind.name)
+            addAll(disabledFeeds)
+        }
+        val artistSql = "SELECT COUNT(DISTINCT artist_key) FROM feed_entries WHERE kind = ?$notInClause AND artist_key != ''"
+        val artists = db.rawQuery(artistSql, baseArgs.toTypedArray()).use { cur ->
+            if (cur.moveToFirst()) cur.getInt(0) else 0
+        }
+
+        val chanArgs = ArrayList<String>(baseArgs.size * 2).apply {
+            addAll(baseArgs)
+            addAll(baseArgs)
+        }
+        val channelSql = """
+            SELECT COUNT(*) FROM (
+                SELECT channel_key AS k FROM feed_entries WHERE kind = ?$notInClause AND channel_key != ''
+                UNION
+                SELECT handle_key AS k FROM feed_entries WHERE kind = ?$notInClause AND handle_key != ''
+            )
+        """.trimIndent()
+        val channels = db.rawQuery(channelSql, chanArgs.toTypedArray()).use { cur ->
+            if (cur.moveToFirst()) cur.getInt(0) else 0
+        }
+        return artists to channels
+    }
+
+    fun asFeedLookup(kind: FeedKind, disabledFeedsProvider: () -> Set<String>): FeedLookup {
+        return object : FeedLookup {
+            override fun lookupArtist(artist: String, minScore: Int): FeedEntry? {
+                return this@HumanTracksDatabase.lookupArtist(kind, artist, minScore, disabledFeedsProvider())
+            }
+
+            override fun lookupChannel(channelIdOrHandle: String, minScore: Int): FeedEntry? {
+                return this@HumanTracksDatabase.lookupChannel(kind, channelIdOrHandle, minScore, disabledFeedsProvider())
+            }
+        }
+    }
+
+    fun asVerdictCacheStore(): VerdictCacheStore {
+        return object : VerdictCacheStore {
+            override fun get(namespace: String, key: String, nowMs: Long, ttlMs: Long): VerdictResult? {
+                if (key.isEmpty()) return null
+                val db = readableDatabase
+                db.rawQuery(
+                    "SELECT verdict_json, cached_at_ms FROM verdict_cache WHERE namespace = ? AND cache_key = ?",
+                    arrayOf(namespace, key)
+                ).use { cur ->
+                    if (!cur.moveToFirst()) return null
+                    val cachedAt = cur.getLong(1)
+                    if (nowMs - cachedAt > ttlMs) return null
+                    return runCatching { json.decodeFromString<VerdictResult>(cur.getString(0)) }.getOrNull()
+                }
+            }
+
+            override fun put(namespace: String, key: String, result: VerdictResult, nowMs: Long, ttlMs: Long) {
+                if (key.isEmpty()) return
+                val db = writableDatabase
+                val cutoff = nowMs - ttlMs
+                val payload = json.encodeToString(result)
+                db.beginTransactionNonExclusive()
+                try {
+                    db.execSQL("DELETE FROM verdict_cache WHERE cached_at_ms < ?", arrayOf(cutoff))
+                    db.execSQL(
+                        """
+                        INSERT INTO verdict_cache (namespace, cache_key, verdict_json, cached_at_ms)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(namespace, cache_key) DO UPDATE SET
+                            verdict_json = excluded.verdict_json,
+                            cached_at_ms = excluded.cached_at_ms
+                        """.trimIndent(),
+                        arrayOf<Any>(namespace, key, payload, nowMs)
+                    )
+                    db.setTransactionSuccessful()
+                } finally {
+                    db.endTransaction()
+                }
+            }
+
+            override fun clear() {
+                writableDatabase.execSQL("DELETE FROM verdict_cache")
+            }
+        }
+    }
+
+    fun appendHistory(entry: HistoryEntry, maxEntries: Int) {
+        if (maxEntries <= 0) return
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            db.execSQL(
+                """
+                INSERT INTO history (timestamp_ms, package_name, artist, title, verdict, matched_rule, skipped)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+                arrayOf<Any>(
+                    entry.timestampMs,
+                    entry.packageName,
+                    entry.artist,
+                    entry.title,
+                    entry.verdict,
+                    entry.matchedRule,
+                    if (entry.skipped) 1 else 0
+                )
+            )
+            db.execSQL(
+                "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?)",
+                arrayOf(maxEntries)
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun loadHistory(limit: Int = 250): List<HistoryEntry> {
+        val db = readableDatabase
+        val out = ArrayList<HistoryEntry>()
+        val sql = if (limit > 0) {
+            "SELECT timestamp_ms, package_name, artist, title, verdict, matched_rule, skipped FROM history ORDER BY id DESC LIMIT ?"
+        } else {
+            "SELECT timestamp_ms, package_name, artist, title, verdict, matched_rule, skipped FROM history ORDER BY id DESC"
+        }
+        val args = if (limit > 0) arrayOf(limit.toString()) else null
+        db.rawQuery(sql, args).use { cur ->
+            while (cur.moveToNext()) {
+                out.add(
+                    HistoryEntry(
+                        timestampMs = cur.getLong(0),
+                        packageName = cur.getString(1),
+                        artist = cur.getString(2),
+                        title = cur.getString(3),
+                        verdict = cur.getString(4),
+                        matchedRule = cur.getString(5),
+                        skipped = cur.getInt(6) != 0
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun clearHistory() {
+        writableDatabase.execSQL("DELETE FROM history")
+    }
+
+    companion object {
+        private const val TAG = "HumanTracksDB"
+        const val DEFAULT_DB_NAME = "human_tracks.db"
+        const val DB_VERSION = 1
+
+        internal const val LOOKUP_ARTIST_SQL = """
+            SELECT feed_id, name, channel_id, handle, score
+            FROM feed_entries
+            WHERE kind = ? AND artist_key = ? AND artist_key != '' AND score >= ?
+            ORDER BY score DESC, id DESC
+        """
+
+        internal const val LOOKUP_CHANNEL_SQL = """
+            SELECT feed_id, name, channel_id, handle, score
+            FROM (
+                SELECT * FROM (
+                    SELECT id, feed_id, name, channel_id, handle, score
+                    FROM feed_entries
+                    WHERE kind = ? AND channel_key = ? AND channel_key != '' AND score >= ?
+                    ORDER BY score DESC, id DESC
+                )
+                UNION ALL
+                SELECT * FROM (
+                    SELECT id, feed_id, name, channel_id, handle, score
+                    FROM feed_entries
+                    WHERE kind = ? AND handle_key = ? AND handle_key != '' AND score >= ?
+                    ORDER BY score DESC, id DESC
+                )
+            )
+            ORDER BY score DESC, id DESC
+        """
+    }
+}

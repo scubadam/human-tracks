@@ -33,6 +33,8 @@ class ThemeAndFeedChooserTest {
         assertTrue(decoded.disabledFeeds.isEmpty())
         assertTrue(decoded.musicBrainzEnabled)
         assertTrue(decoded.customAllowFeedUrls.isEmpty())
+        assertTrue(decoded.autoSyncEnabled)
+        assertTrue(decoded.autoSyncWifiOnly)
         assertEquals(7, decoded.minFeedScore)
     }
 
@@ -84,6 +86,7 @@ class ThemeAndFeedChooserTest {
         } finally {
             container.setFeedCacheEntriesForTest(emptyMap())
             container.updatePolicy(prevPolicy)
+            AppContainer.resetForTest()
         }
     }
 }
