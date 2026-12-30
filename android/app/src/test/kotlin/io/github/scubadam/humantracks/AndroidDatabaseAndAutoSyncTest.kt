@@ -11,11 +11,18 @@ import io.github.scubadam.humantracks.engine.FeedEntry
 import io.github.scubadam.humantracks.engine.FeedKind
 import io.github.scubadam.humantracks.engine.HistoryEntry
 import io.github.scubadam.humantracks.engine.MusicBrainzClient
+import io.github.scubadam.humantracks.engine.MusicBrainzEnricher
 import io.github.scubadam.humantracks.engine.PolicyConfig
 import io.github.scubadam.humantracks.engine.TrackInput
 import io.github.scubadam.humantracks.engine.VerdictEngine
+import io.github.scubadam.humantracks.engine.VerdictResult
+import io.github.scubadam.humantracks.engine.VerifiedHumanRecord
 import io.github.scubadam.humantracks.service.FeedSyncJobService
 import io.github.scubadam.humantracks.service.FeedSyncScheduler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -79,10 +86,12 @@ class AndroidDatabaseAndAutoSyncTest {
                 allowFeedProvider = { database.asFeedLookup(FeedKind.HUMAN_ALLOWLIST) { disabledFeeds } },
                 musicBrainz = mbClient,
                 cacheStore = database.asVerdictCacheStore(),
+                verifiedHumanStore = database.asVerifiedHumanStore(),
                 nowMs = { fakeNow }
             )
 
-            // 1a. Verdict persists in SQLite across DB close/reopen without a second HTTP call.
+            // 1a. Pre-2023 verified human persists permanently in SQLite verified_humans across reopen,
+            // past 24h TTL, and across invalidateCache() without a second HTTP call.
             server.enqueue(
                 MockResponse()
                     .setResponseCode(200)
@@ -90,7 +99,10 @@ class AndroidDatabaseAndAutoSyncTest {
             )
             var engine = buildEngine(db)
             val policy = PolicyConfig(musicBrainzEnabled = true, protectKnownHumanHomonyms = true)
-            val first = engine.evaluate(TrackInput(artist = "Pre-AI Quartet", title = "Track 1"), policy)
+            val first = engine.evaluate(
+                TrackInput(artist = "Pre-AI Quartet", title = "Track 1", source = VerdictEngine.SOURCE_PREVIEW),
+                policy
+            )
             assertEquals("ALLOW", first.verdict)
             assertEquals("verified_human_footprint", first.matchedRule)
             assertFalse(first.cached)
@@ -99,24 +111,66 @@ class AndroidDatabaseAndAutoSyncTest {
             db.close()
             db = HumanTracksDatabase(ctx, dbName)
             engine = buildEngine(db)
+            // Advance well past 24h TTL and clear transient cache — permanent verified human still short-circuits!
+            fakeNow += (90L * 24L * 60L * 60L * 1000L)
+            engine.invalidateCache()
             val cached = engine.evaluate(TrackInput(artist = "Pre-AI Quartet", title = "Track 1"), policy)
             assertEquals("ALLOW", cached.verdict)
-            assertEquals("verified_human_footprint", cached.matchedRule)
+            assertEquals("verified_human_cached", cached.matchedRule)
             assertTrue(cached.cached)
             assertEquals(1, server.requestCount)
 
-            // 1b. Advancing past 24h TTL expires cached verdict and re-queries MusicBrainz.
-            fakeNow += (24L * 60L * 60L * 1000L) + 1_000L
+            // 1b. Post-2023 artist with trusted Bandcamp profile also persists permanently in verified_humans.
             server.enqueue(
                 MockResponse()
                     .setResponseCode(200)
-                    .setBody("""{"artists":[{"id":"mbid-1","name":"Pre-AI Quartet","score":100,"life-span":{"begin":"2014"}}]}""")
+                    .setBody("""{"artists":[{"id":"mbid-new","name":"New Indie Duo","score":100,"life-span":{"begin":"2025"}}]}""")
             )
-            val refreshed = engine.evaluate(TrackInput(artist = "Pre-AI Quartet", title = "Track 1"), policy)
-            assertFalse(refreshed.cached)
-            assertEquals(2, server.requestCount)
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"release-groups":[{"first-release-date":"2025-02-01"}]}""")
+            )
+            server.enqueue(
+                MockResponse()
+                    .setResponseCode(200)
+                    .setBody("""{"relations":[{"url":{"resource":"https://newindieduo.bandcamp.com"}}]}""")
+            )
+            val modernFirst = engine.evaluate(
+                TrackInput(artist = "New Indie Duo", title = "Single", source = VerdictEngine.SOURCE_PREVIEW),
+                policy
+            )
+            assertEquals("verified_human_footprint", modernFirst.matchedRule)
+            val modernCached = engine.evaluate(TrackInput(artist = "New Indie Duo", title = "Single 2"), policy)
+            assertEquals("verified_human_cached", modernCached.matchedRule)
+            assertTrue(modernCached.cached)
+            assertEquals(4, server.requestCount)
 
-            // 1c. Homonym protection result persists in SQLite across DB reopen.
+            // 1c. Definitive negative "not found" result stays in 24h verdict_cache and expires after 24h.
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"artists":[]}"""))
+            val missFirst = engine.evaluate(
+                TrackInput(artist = "Unknown Miss", title = "T1", source = VerdictEngine.SOURCE_PREVIEW),
+                policy
+            )
+            assertEquals("conservative_allow_unlisted", missFirst.matchedRule)
+            assertEquals(5, server.requestCount)
+            val missCached = engine.evaluate(
+                TrackInput(artist = "Unknown Miss", title = "T1", source = VerdictEngine.SOURCE_PREVIEW),
+                policy
+            )
+            assertTrue(missCached.cached)
+            assertEquals(5, server.requestCount)
+
+            fakeNow += (24L * 60L * 60L * 1000L) + 1_000L
+            server.enqueue(MockResponse().setResponseCode(200).setBody("""{"artists":[]}"""))
+            val missRefreshed = engine.evaluate(
+                TrackInput(artist = "Unknown Miss", title = "T1", source = VerdictEngine.SOURCE_PREVIEW),
+                policy
+            )
+            assertFalse(missRefreshed.cached)
+            assertEquals(6, server.requestCount)
+
+            // 1d. Homonym protection saves permanently into verified_humans across DB reopen.
             db.replaceFeed(
                 "feed-block",
                 FeedKind.AI_BLOCKLIST,
@@ -135,18 +189,18 @@ class AndroidDatabaseAndAutoSyncTest {
             assertEquals("ALLOW", homonymFirst.verdict)
             assertEquals("protected_human_homonym", homonymFirst.matchedRule)
             assertFalse(homonymFirst.cached)
-            assertEquals(3, server.requestCount)
+            assertEquals(7, server.requestCount)
 
             db.close()
             db = HumanTracksDatabase(ctx, dbName)
             engine = buildEngine(db)
             val homonymCached = engine.evaluate(TrackInput(artist = "Classic Homonym", title = "Song B"), policy)
             assertEquals("ALLOW", homonymCached.verdict)
-            assertEquals("protected_human_homonym", homonymCached.matchedRule)
+            assertEquals("verified_human_cached", homonymCached.matchedRule)
             assertTrue(homonymCached.cached)
-            assertEquals(3, server.requestCount)
+            assertEquals(7, server.requestCount)
 
-            // 1d. Live disabled-feed toggles and allowlist precedence take effect immediately.
+            // 1e. Live disabled-feed toggles and allowlist precedence take effect immediately.
             db.replaceFeed(
                 "feed-allow",
                 FeedKind.HUMAN_ALLOWLIST,
@@ -169,11 +223,12 @@ class AndroidDatabaseAndAutoSyncTest {
             assertEquals("ALLOW", allowedAgain.verdict)
             assertEquals("conservative_allow_unlisted", allowedAgain.matchedRule)
 
-            // Invalidate clears persistent SQLite cache rows.
+            // invalidateCache() clears transient verdict_cache while keeping permanent verified_humans;
+            // clearVerifiedHumans() clears permanent verified_humans.
             assertNotNull(
                 db.asVerdictCacheStore().get(
                     VerdictEngine.CACHE_NS_VERDICT,
-                    "pre-ai quartet",
+                    "unknown miss",
                     fakeNow,
                     24L * 60L * 60L * 1000L
                 )
@@ -182,11 +237,14 @@ class AndroidDatabaseAndAutoSyncTest {
             assertNull(
                 db.asVerdictCacheStore().get(
                     VerdictEngine.CACHE_NS_VERDICT,
-                    "pre-ai quartet",
+                    "unknown miss",
                     fakeNow,
                     24L * 60L * 60L * 1000L
                 )
             )
+            assertEquals(3, db.asVerifiedHumanStore().count())
+            engine.clearVerifiedHumans()
+            assertEquals(0, db.asVerifiedHumanStore().count())
         } finally {
             db.close()
             ctx.deleteDatabase(dbName)
@@ -452,6 +510,144 @@ class AndroidDatabaseAndAutoSyncTest {
         } finally {
             feedsFile.delete()
             historyFile.delete()
+        }
+    }
+
+    @Test
+    fun appContainerClearVerifiedHumanCacheResetsStoreAndCount() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val container = AppContainer.get(ctx)
+        container.verifiedHumanStore.put(
+            VerifiedHumanRecord(
+                artistKey = "cached legend",
+                artistName = "Cached Legend",
+                mbid = "mb-legend",
+                earliestYear = 1995,
+                source = "musicbrainz",
+                reason = "verified MusicBrainz artist since 1995",
+                verifiedAtMs = 1000L
+            )
+        )
+        val now = System.currentTimeMillis()
+        container.db.asVerdictCacheStore().put(
+            VerdictEngine.CACHE_NS_VERDICT,
+            "unknown cached",
+            VerdictResult("Unknown Cached", "T1", "ALLOW", "none", "conservative_allow_unlisted", listOf("miss")),
+            now,
+            86_400_000L
+        )
+        container.refreshVerifiedHumansCount()
+        assertEquals(1, container.verifiedHumansCount.value)
+        assertNotNull(container.db.asVerdictCacheStore().get(VerdictEngine.CACHE_NS_VERDICT, "unknown cached", now, 86_400_000L))
+
+        container.clearVerifiedHumanCache()
+        assertEquals(0, container.verifiedHumansCount.value)
+        assertEquals(0, container.verifiedHumanStore.count())
+        assertNull(container.db.asVerdictCacheStore().get(VerdictEngine.CACHE_NS_VERDICT, "unknown cached", now, 86_400_000L))
+    }
+
+    @Test
+    fun endToEndConservativePlaybackAsyncEnrichmentThenCachedShortCircuit() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val dbName = "test_e2e_async_enrich.db"
+        ctx.deleteDatabase(dbName)
+        val preAiAttempts = AtomicInteger(0)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty().lowercase()
+                return when {
+                    path.contains("pre-ai") -> {
+                        if (preAiAttempts.incrementAndGet() == 1) {
+                            MockResponse().setResponseCode(503).setHeader("Retry-After", "1").setBody("busy")
+                        } else {
+                            MockResponse().setResponseCode(200).setBody(
+                                """{"artists":[{"id":"mb-pre","name":"Pre-AI Quartet","score":100,"life-span":{"begin":"2008"}}]}"""
+                            )
+                        }
+                    }
+                    path.startsWith("/ws/2/release-group?artist=mb-mod") -> {
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"release-groups":[{"first-release-date":"2024-06-01"}]}"""
+                        )
+                    }
+                    path.startsWith("/ws/2/artist/mb-mod") -> {
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"relations":[{"url":{"resource":"https://modernband.bandcamp.com"}}]}"""
+                        )
+                    }
+                    path.contains("modern") -> {
+                        MockResponse().setResponseCode(200).setBody(
+                            """{"artists":[{"id":"mb-mod","name":"Modern Duo","score":100,"life-span":{"begin":"2024"}}]}"""
+                        )
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        var db = HumanTracksDatabase(ctx, dbName)
+        try {
+            val savedLatch = CountDownLatch(2)
+            val mbClient = MusicBrainzClient(
+                baseUrl = server.url("/").toString(),
+                minGapMs = 0L,
+                maxRetryAttempts = 2,
+                retryBaseDelayMs = 0L
+            )
+            val enricher = MusicBrainzEnricher(
+                musicBrainz = mbClient,
+                verifiedHumanStore = db.asVerifiedHumanStore(),
+                verdictCacheStore = db.asVerdictCacheStore(),
+                scope = scope,
+                onVerifiedSaved = { savedLatch.countDown() },
+                retryDelaysMs = listOf(10L, 10L)
+            )
+            val engine = VerdictEngine(
+                feedProvider = { db.asFeedLookup(FeedKind.AI_BLOCKLIST) { emptySet() } },
+                musicBrainz = mbClient,
+                cacheStore = db.asVerdictCacheStore(),
+                verifiedHumanStore = db.asVerifiedHumanStore(),
+                onUnverifiedArtistForBackgroundEnrich = { artist, pol -> enricher.enqueue(artist, pol) }
+            )
+            val policy = PolicyConfig(mode = io.github.scubadam.humantracks.engine.DetectionMode.CONSERVATIVE)
+
+            // Play 1 returns immediately without blocking playback and enqueues async enrichment.
+            val playPre1 = engine.evaluate(TrackInput(artist = "Pre-AI Quartet", title = "T1", source = "android_auto"), policy)
+            val playMod1 = engine.evaluate(TrackInput(artist = "Modern Duo", title = "T1", source = "android_auto"), policy)
+            assertEquals("conservative_allow_unlisted", playPre1.matchedRule)
+            assertEquals("conservative_allow_unlisted", playMod1.matchedRule)
+
+            assertTrue("Timed out waiting for SQLite async enrichment", savedLatch.await(5, TimeUnit.SECONDS))
+            assertEquals(2, db.asVerifiedHumanStore().count())
+            val reqCountAfterEnrich = server.requestCount
+
+            // Reopen SQLite and clear transient verdict_cache; Play 2 short-circuits permanently with 0 extra HTTP requests.
+            db.close()
+            db = HumanTracksDatabase(ctx, dbName)
+            val reopenedEngine = VerdictEngine(
+                feedProvider = { db.asFeedLookup(FeedKind.AI_BLOCKLIST) { emptySet() } },
+                musicBrainz = mbClient,
+                cacheStore = db.asVerdictCacheStore(),
+                verifiedHumanStore = db.asVerifiedHumanStore()
+            )
+            reopenedEngine.invalidateCache()
+
+            val playPre2 = reopenedEngine.evaluate(TrackInput(artist = "Pre-AI Quartet", title = "T2", source = "android_auto"), policy)
+            val playMod2 = reopenedEngine.evaluate(TrackInput(artist = "Modern Duo", title = "T2", source = "android_auto"), policy)
+            assertEquals("ALLOW", playPre2.verdict)
+            assertEquals("verified_human_cached", playPre2.matchedRule)
+            assertTrue(playPre2.cached)
+            assertEquals("ALLOW", playMod2.verdict)
+            assertEquals("verified_human_cached", playMod2.matchedRule)
+            assertTrue(playMod2.cached)
+            assertEquals(reqCountAfterEnrich, server.requestCount)
+        } finally {
+            scope.cancel()
+            db.close()
+            ctx.deleteDatabase(dbName)
+            server.shutdown()
         }
     }
 

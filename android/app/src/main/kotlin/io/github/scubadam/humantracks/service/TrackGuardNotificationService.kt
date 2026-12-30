@@ -122,12 +122,11 @@ class TrackGuardNotificationService : NotificationListenerService() {
                 }
 
                 override fun onPlaybackStateChanged(state: PlaybackState?) {
-                    when (state?.state) {
-                        PlaybackState.STATE_PLAYING -> handleTrack(controller, controller.metadata)
-                        PlaybackState.STATE_STOPPED,
-                        PlaybackState.STATE_PAUSED,
-                        PlaybackState.STATE_NONE -> lastTrackKeys.remove(controller.packageName)
-                        else -> Unit
+                    val s = state?.state ?: return
+                    if (s == PlaybackState.STATE_PLAYING) {
+                        handleTrack(controller, controller.metadata)
+                    } else {
+                        onPlaybackStateChangeForTest(controller.packageName, s)
                     }
                 }
             }
@@ -146,13 +145,10 @@ class TrackGuardNotificationService : NotificationListenerService() {
         val rawAlbum = md.getString(MediaMetadata.METADATA_KEY_ALBUM) ?: ""
         val rawSub = md.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE) ?: ""
 
-        val split = ArtistNormalizer.splitArtists(rawArtist, rawTitle, rawSub)
-        if (split.primary.isEmpty() && split.inferredTitle.isEmpty()) return
-
-        val trackKey = computeTrackKey(rawArtist, rawTitle, rawSub)
         val pkg = controller.packageName
-        if (lastTrackKeys[pkg] == trackKey) return
-        lastTrackKeys[pkg] = trackKey
+        if (!shouldProcessTrack(pkg, rawArtist, rawTitle, rawSub)) return
+        val split = ArtistNormalizer.splitArtists(rawArtist, rawTitle, rawSub)
+        val trackKey = computeTrackKey(rawArtist, rawTitle, rawSub)
 
         val container = AppContainer.get(this)
         container.updateNowPlaying("${split.primary} — ${split.inferredTitle}")
@@ -228,6 +224,26 @@ class TrackGuardNotificationService : NotificationListenerService() {
         }
         controllersByToken.clear()
         lastTrackKeys.clear()
+    }
+
+    internal fun shouldProcessTrack(
+        pkg: String,
+        rawArtist: String?,
+        rawTitle: String?,
+        rawSub: String?
+    ): Boolean {
+        val split = ArtistNormalizer.splitArtists(rawArtist, rawTitle, rawSub)
+        if (split.primary.isEmpty()) return false
+        val trackKey = computeTrackKey(rawArtist.orEmpty(), rawTitle.orEmpty(), rawSub.orEmpty())
+        if (lastTrackKeys[pkg] == trackKey) return false
+        lastTrackKeys[pkg] = trackKey
+        return true
+    }
+
+    internal fun onPlaybackStateChangeForTest(pkg: String, state: Int) {
+        if (state == PlaybackState.STATE_NONE) {
+            lastTrackKeys.remove(pkg)
+        }
     }
 
     companion object {

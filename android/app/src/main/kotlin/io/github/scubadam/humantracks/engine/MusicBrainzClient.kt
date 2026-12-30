@@ -37,7 +37,9 @@ class MusicBrainzClient(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(2500, TimeUnit.MILLISECONDS)
-        .build()
+        .build(),
+    private val maxRetryAttempts: Int = 2,
+    private val retryBaseDelayMs: Long = 1500L
 ) : MusicBrainzLookup {
     private val json = Json { ignoreUnknownKeys = true }
     private val rateMutex = Mutex()
@@ -103,29 +105,56 @@ class MusicBrainzClient(
     }
 
     private suspend fun fetchJsonObject(path: String): JsonObject? {
-        rateMutex.withLock {
-            if (minGapMs > 0L) {
-                val wait = (lastRequestAtMs + minGapMs) - System.currentTimeMillis()
-                if (wait > 0L) delay(wait)
+        val attempts = maxRetryAttempts.coerceAtLeast(1)
+        for (attempt in 1..attempts) {
+            rateMutex.withLock {
+                if (minGapMs > 0L) {
+                    val wait = (lastRequestAtMs + minGapMs) - System.currentTimeMillis()
+                    if (wait > 0L) delay(wait)
+                }
+                lastRequestAtMs = System.currentTimeMillis()
             }
-            lastRequestAtMs = System.currentTimeMillis()
+
+            val req = Request.Builder()
+                .url("${baseUrl.trimEnd('/')}$path")
+                .header("User-Agent", "HumanTracks-Android/0.4.1 (+https://github.com/scubadam/human-tracks)")
+                .header("Accept", "application/json")
+                .build()
+
+            var retryWaitMs: Long? = null
+            val parsed = runCatching {
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val source = resp.body.source()
+                        source.request(MAX_BODY_BYTES + 1)
+                        if (source.buffer.size > MAX_BODY_BYTES) return@use null
+                        return@use json.parseToJsonElement(source.buffer.readUtf8()).jsonObject
+                    }
+                    if ((resp.code == 503 || resp.code == 429) && attempt < attempts) {
+                        retryWaitMs = if (retryBaseDelayMs <= 0L) {
+                            0L
+                        } else {
+                            val headerSec = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                            if (headerSec != null) {
+                                headerSec.coerceIn(1L, 5L) * 1000L
+                            } else {
+                                retryBaseDelayMs * attempt
+                            }
+                        }
+                    }
+                    null
+                }
+            }.getOrNull()
+
+            if (parsed != null) return parsed
+            val waitMs = retryWaitMs
+            if (waitMs != null) {
+                if (waitMs > 0L) delay(waitMs)
+                continue
+            }
+            return null
         }
-
-        val req = Request.Builder()
-            .url("${baseUrl.trimEnd('/')}$path")
-            .header("User-Agent", "HumanTracks-Android/0.4.1 (+https://github.com/scubadam/human-tracks)")
-            .header("Accept", "application/json")
-            .build()
-
-        return runCatching {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val source = resp.body.source()
-                source.request(MAX_BODY_BYTES + 1)
-                if (source.buffer.size > MAX_BODY_BYTES) return@use null
-                json.parseToJsonElement(source.buffer.readUtf8()).jsonObject
-            }
-        }.getOrNull()
+        return null
     }
 
     companion object {

@@ -157,6 +157,7 @@ private fun HumanTracksApp(container: AppContainer) {
     val history by container.history.collectAsState()
     val feedStats by container.feedStats.collectAsState()
     val nowPlaying by container.nowPlaying.collectAsState()
+    val verifiedHumansCount by container.verifiedHumansCount.collectAsState()
 
     Scaffold(
         bottomBar = {
@@ -190,7 +191,7 @@ private fun HumanTracksApp(container: AppContainer) {
         ) {
             when (tab) {
                 0 -> DashboardScreen(container, nowPlaying, policy, feedStats, history)
-                1 -> ListsAndFeedsScreen(container, policy, feedStats)
+                1 -> ListsAndFeedsScreen(container, policy, feedStats, verifiedHumansCount)
                 2 -> PolicyAndServerScreen(container, policy)
             }
         }
@@ -369,11 +370,13 @@ private fun openUrl(context: Context, url: String) {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ListsAndFeedsScreen(
     container: AppContainer,
     policy: PolicyConfig,
-    feedStats: AppContainer.FeedStats
+    feedStats: AppContainer.FeedStats,
+    verifiedHumansCount: Int
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -410,8 +413,20 @@ private fun ListsAndFeedsScreen(
                             onCheckedChange = { container.updatePolicy(policy.copy(musicBrainzEnabled = it)) }
                         )
                     }
-                    TextButton(onClick = { openUrl(context, "https://musicbrainz.org") }) {
-                        Text("Open musicbrainz.org ↗")
+                    Text(
+                        "Cached: $verifiedHumansCount verified human artists (pre-2023 & trusted profiles; short-circuits AI checks until cleared)",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { openUrl(context, "https://musicbrainz.org") }) {
+                            Text("Open musicbrainz.org ↗")
+                        }
+                        OutlinedButton(
+                            enabled = verifiedHumansCount > 0,
+                            onClick = { container.clearVerifiedHumanCache() }
+                        ) {
+                            Text("Clear Verified Cache")
+                        }
                     }
 
                     HorizontalDivider()

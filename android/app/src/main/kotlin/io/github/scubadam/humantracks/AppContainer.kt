@@ -12,6 +12,7 @@ import io.github.scubadam.humantracks.engine.FeedLookup
 import io.github.scubadam.humantracks.engine.FeedParser
 import io.github.scubadam.humantracks.engine.HistoryEntry
 import io.github.scubadam.humantracks.engine.MusicBrainzClient
+import io.github.scubadam.humantracks.engine.MusicBrainzEnricher
 import io.github.scubadam.humantracks.engine.PolicyConfig
 import io.github.scubadam.humantracks.engine.RemoteServerClient
 import io.github.scubadam.humantracks.engine.TrackInput
@@ -55,12 +56,27 @@ class AppContainer private constructor(context: Context) {
     private val _policy = MutableStateFlow(store.loadPolicy())
     val policy: StateFlow<PolicyConfig> = _policy.asStateFlow()
 
+    val verifiedHumanStore = db.asVerifiedHumanStore()
+    private val _verifiedHumansCount = MutableStateFlow(0)
+    val verifiedHumansCount: StateFlow<Int> = _verifiedHumansCount.asStateFlow()
+
+    private val mbClient = MusicBrainzClient(client = mbHttpClient)
+    private val mbEnricher = MusicBrainzEnricher(
+        musicBrainz = mbClient,
+        verifiedHumanStore = verifiedHumanStore,
+        verdictCacheStore = db.asVerdictCacheStore(),
+        scope = appScope,
+        onVerifiedSaved = { refreshVerifiedHumansCount() }
+    )
+
     val engine = VerdictEngine(
         feedProvider = { db.asFeedLookup(FeedKind.AI_BLOCKLIST) { _policy.value.disabledFeeds } },
-        musicBrainz = MusicBrainzClient(client = mbHttpClient),
+        musicBrainz = mbClient,
         remoteServer = RemoteServerClient(client = remoteHttpClient),
         allowFeedProvider = { db.asFeedLookup(FeedKind.HUMAN_ALLOWLIST) { _policy.value.disabledFeeds } },
-        cacheStore = db.asVerdictCacheStore()
+        cacheStore = db.asVerdictCacheStore(),
+        verifiedHumanStore = verifiedHumanStore,
+        onUnverifiedArtistForBackgroundEnrich = { artist, pol -> mbEnricher.enqueue(artist, pol) }
     )
 
     private val _history = MutableStateFlow<List<HistoryEntry>>(emptyList())
@@ -88,6 +104,7 @@ class AppContainer private constructor(context: Context) {
             _history.value = runCatching { db.loadHistory(_policy.value.maxHistoryEntries) }.getOrDefault(emptyList())
             rebuildFeedState(_policy.value, store.lastFeedsSyncMs(), "")
         }
+        refreshVerifiedHumansCount()
         FeedSyncScheduler.syncSchedule(appContext, _policy.value)
     }
 
@@ -217,6 +234,7 @@ class AppContainer private constructor(context: Context) {
         if (!curPol.keepHistory) return
         db.appendHistory(entry, curPol.maxHistoryEntries)
         _history.value = db.loadHistory(curPol.maxHistoryEntries)
+        refreshVerifiedHumansCount()
     }
 
     fun clearHistory() {
@@ -224,12 +242,24 @@ class AppContainer private constructor(context: Context) {
         _history.value = emptyList()
     }
 
+    fun clearVerifiedHumanCache() {
+        engine.clearVerifiedHumans()
+        engine.invalidateCache()
+        refreshVerifiedHumansCount()
+    }
+
+    internal fun refreshVerifiedHumansCount() {
+        _verifiedHumansCount.value = runCatching { verifiedHumanStore.count() }.getOrDefault(0)
+    }
+
     suspend fun checkArtistPreview(artist: String): VerdictResult {
         val cleaned = artist.trim()
-        return engine.evaluate(
-            TrackInput(artist = cleaned, title = "Preview Check", source = "android_preview"),
+        val result = engine.evaluate(
+            TrackInput(artist = cleaned, title = "Preview Check", source = VerdictEngine.SOURCE_PREVIEW),
             _policy.value
         )
+        refreshVerifiedHumansCount()
+        return result
     }
 
     suspend fun syncFeeds(): String = withContext(Dispatchers.IO) {

@@ -13,6 +13,7 @@ import io.github.scubadam.humantracks.engine.FeedEntry
 import io.github.scubadam.humantracks.engine.FeedKind
 import io.github.scubadam.humantracks.engine.HistoryEntry
 import io.github.scubadam.humantracks.engine.VerdictResult
+import io.github.scubadam.humantracks.engine.VerifiedHumanRecord
 import io.github.scubadam.humantracks.service.FeedSyncJobService
 import io.github.scubadam.humantracks.service.FeedSyncScheduler
 import kotlinx.serialization.encodeToString
@@ -161,6 +162,20 @@ class RealAndroidSystemAndDbInstrumentedTest {
             db.appendHistory(HistoryEntry(200L, "pkg", "Mid", "T1", "SKIP", "r", true), maxEntries = 2)
             db.appendHistory(HistoryEntry(300L, "pkg", "New", "T2", "ALLOW", "r", false), maxEntries = 2)
 
+            val verifiedStore = db.asVerifiedHumanStore()
+            verifiedStore.put(
+                VerifiedHumanRecord(
+                    artistKey = "verified duo",
+                    artistName = "Verified Duo",
+                    mbid = "mb-emu",
+                    earliestYear = 2025,
+                    hasHumanLinks = true,
+                    source = "musicbrainz",
+                    reason = "verified MusicBrainz artist with trusted human music profile",
+                    verifiedAtMs = 4_000L
+                )
+            )
+
             db.close()
             db = HumanTracksDatabase(ctx, dbName)
 
@@ -174,6 +189,12 @@ class RealAndroidSystemAndDbInstrumentedTest {
                 db.asVerdictCacheStore().get("verdict", "emulator synth", nowMs = 3_000L, ttlMs = 10_000L)?.matchedRule
             )
             assertEquals(listOf("New", "Mid"), db.loadHistory(10).map { it.artist })
+
+            val reopenedVerified = db.asVerifiedHumanStore()
+            assertEquals(1, reopenedVerified.count())
+            assertTrue(reopenedVerified.get("verified duo")?.hasHumanLinks == true)
+            reopenedVerified.clear()
+            assertEquals(0, reopenedVerified.count())
         } finally {
             db.close()
             ctx.deleteDatabase(dbName)
